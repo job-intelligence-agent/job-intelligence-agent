@@ -1,10 +1,216 @@
+"""
+Abstract base scraper — every scraper implements this interface.
+Provides: stealth-layer wiring, block detection, retry logic,
+structured logging, and the normalised job dict contract.
+"""
+import asyncio
+import re
 from abc import ABC, abstractmethod
-from typing import List
+from datetime import datetime, timezone
+from typing import Optional
+
+import httpx
+
+from scrapers.stealth.block_detector import inspect as detect_block, backoff_seconds
+from scrapers.stealth.fingerprint_rotator import next_fingerprint, Fingerprint
+from scrapers.stealth.header_forge import forge, forge_api
+from scrapers.stealth.request_pacer import pace
+from services.logger import get_logger
+
+MAX_RETRIES = 5
 
 
 class BaseScraper(ABC):
     source_name: str = ""
 
+    def __init__(self):
+        if not self.source_name:
+            raise RuntimeError(f"{self.__class__.__name__} must set source_name")
+        self.logger = get_logger(f"scraper.{self.source_name}")
+        self._fingerprint: Optional[Fingerprint] = None
+        self._jobs_fetched: int = 0
+
+    # ------------------------------------------------------------------
+    # Abstract interface
+    # ------------------------------------------------------------------
+
     @abstractmethod
-    async def fetch(self, role: str, limit: int) -> List[dict]:
-        """Return list of raw job dicts with at minimum: title, company, description, apply_url, posted_at."""
+    async def fetch(self, role: str, limit: int) -> list[dict]:
+        """
+        Fetch up to `limit` jobs matching `role`.
+        Returns list of normalised job dicts (see _normalise_job).
+        """
+
+    # ------------------------------------------------------------------
+    # HTTP helpers — used by all concrete scrapers
+    # ------------------------------------------------------------------
+
+    def _rotate_fingerprint(self) -> Fingerprint:
+        self._fingerprint = next_fingerprint()
+        self.logger.debug(
+            "fingerprint_rotated",
+            source=self.source_name,
+            fp_id=self._fingerprint.fingerprint_id,
+        )
+        return self._fingerprint
+
+    async def _get(
+        self,
+        url: str,
+        params: Optional[dict] = None,
+        api_call: bool = False,
+        origin: Optional[str] = None,
+        timeout: float = 30.0,
+    ) -> tuple[int, str, dict]:
+        """
+        Make a GET request with stealth headers and block detection.
+        Returns (status_code, body_text, response_headers).
+        Raises RuntimeError on max retries exceeded.
+        """
+        if self._fingerprint is None:
+            self._rotate_fingerprint()
+
+        for attempt in range(1, MAX_RETRIES + 1):
+            fp = self._fingerprint
+
+            if api_call and origin:
+                headers = forge_api(fp, origin)
+            else:
+                headers = forge(fp)
+
+            try:
+                async with httpx.AsyncClient(
+                    timeout=timeout,
+                    follow_redirects=True,
+                ) as client:
+                    resp = await client.get(url, headers=headers, params=params)
+
+                body = resp.text
+                result = detect_block(resp.status_code, body, dict(resp.headers))
+
+                if result.blocked:
+                    wait = result.retry_after_seconds or backoff_seconds(attempt)
+                    self.logger.warning(
+                        "block_detected",
+                        source=self.source_name,
+                        url=url,
+                        reason=result.reason,
+                        captcha=result.captcha,
+                        honeypot=result.honeypot,
+                        wait_seconds=wait,
+                        attempt=attempt,
+                    )
+
+                    if result.honeypot:
+                        raise RuntimeError(
+                            f"Honeypot detected on {self.source_name} — aborting source"
+                        )
+                    if result.captcha:
+                        raise RuntimeError(
+                            f"CAPTCHA detected on {self.source_name} — marking blocked"
+                        )
+                    if attempt >= MAX_RETRIES:
+                        raise RuntimeError(
+                            f"Max retries reached for {self.source_name}: {result.reason}"
+                        )
+
+                    self._rotate_fingerprint()
+                    await asyncio.sleep(wait)
+                    continue
+
+                # Pace after every successful response
+                await pace(len(body))
+
+                self.logger.info(
+                    "http_get",
+                    source=self.source_name,
+                    url=url,
+                    status=resp.status_code,
+                    body_bytes=len(body),
+                    attempt=attempt,
+                )
+                return resp.status_code, body, dict(resp.headers)
+
+            except (httpx.TimeoutException, httpx.ConnectError) as e:
+                wait = backoff_seconds(attempt)
+                self.logger.warning(
+                    "http_error",
+                    source=self.source_name,
+                    url=url,
+                    error=str(e),
+                    wait_seconds=wait,
+                    attempt=attempt,
+                )
+                if attempt >= MAX_RETRIES:
+                    raise RuntimeError(
+                        f"{self.source_name} HTTP failed after {MAX_RETRIES} attempts: {e}"
+                    ) from e
+                await asyncio.sleep(wait)
+
+        raise RuntimeError(f"{self.source_name}: _get exhausted retries for {url}")
+
+    # ------------------------------------------------------------------
+    # Normalised job dict — output contract (matches scraper output schema)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _normalise_job(
+        title: str,
+        company: str,
+        description_html: str,
+        apply_url: str,
+        source: str,
+        location: Optional[str] = None,
+        posted_at: Optional[str] = None,
+        external_id: Optional[str] = None,
+        salary_raw: Optional[str] = None,
+    ) -> dict:
+        return {
+            "title": title.strip(),
+            "company": company.strip(),
+            "description": _strip_html(description_html),
+            "description_html": description_html,
+            "apply_url": apply_url.strip(),
+            "source": source,
+            "location": location,
+            "posted_at": posted_at,
+            "external_id": str(external_id) if external_id else None,
+            "salary_raw": salary_raw,
+        }
+
+    # ------------------------------------------------------------------
+    # Role filter — simple keyword match used by API scrapers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _matches_role(title: str, description: str, role: str) -> bool:
+        """True if title or description contains any word from the role query."""
+        if not role:
+            return True
+        role_tokens = [t.lower() for t in role.split() if len(t) > 2]
+        combined = (title + " " + description).lower()
+        return any(token in combined for token in role_tokens)
+
+    @property
+    def jobs_fetched(self) -> int:
+        return self._jobs_fetched
+
+
+# ---------------------------------------------------------------------------
+# HTML stripping
+# ---------------------------------------------------------------------------
+
+_TAG_RE = re.compile(r"<[^>]+>")
+_WHITESPACE_RE = re.compile(r"\s{2,}")
+
+
+def _strip_html(html: str) -> str:
+    """Strip HTML tags and normalise whitespace."""
+    if not html:
+        return ""
+    text = _TAG_RE.sub(" ", html)
+    text = text.replace("&amp;", "&").replace("&lt;", "<").replace(
+        "&gt;", ">"
+    ).replace("&nbsp;", " ").replace("&#39;", "'").replace("&quot;", '"')
+    text = _WHITESPACE_RE.sub(" ", text)
+    return text.strip()
