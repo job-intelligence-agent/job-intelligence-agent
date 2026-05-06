@@ -3,8 +3,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
 from config import settings
+from database import engine
 from services.logger import get_logger
 from api.routes import resume, scan, results, history
+
+# Import all models so Alembic/metadata can see them
+import models  # noqa: F401
 
 logger = get_logger(__name__)
 
@@ -13,6 +17,7 @@ logger = get_logger(__name__)
 async def lifespan(app: FastAPI):
     logger.info("startup", service="job-intelligence-agent", env=settings.APP_ENV)
     yield
+    await engine.dispose()
     logger.info("shutdown", service="job-intelligence-agent")
 
 
@@ -24,7 +29,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=[f"http://localhost:{settings.FRONTEND_PORT}"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

@@ -1,6 +1,6 @@
 from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, Float
+from database import Base
 import datetime
-from .resume import Base
 
 
 class Job(Base):
@@ -13,7 +13,7 @@ class Job(Base):
     company = Column(String(256), nullable=False)
     location = Column(String(256), nullable=True)
     seniority = Column(String(32), nullable=True)
-    description_hash = Column(String(64), nullable=False)
+    description_hash = Column(String(64), nullable=False, index=True)
     posted_at = Column(DateTime, nullable=True)
     scraped_at = Column(DateTime, default=datetime.datetime.utcnow)
     apply_url = Column(Text, nullable=True)
