@@ -105,7 +105,7 @@ class ResumeSkill(BaseSkill):
                 return PreflightResult.stop(
                     "PII must be scrubbed before LLM parse — call pii_scrubber.scrub() first"
                 )
-            if context.get("resume_text_length", 0) < 100:
+            if context.get("resume_text_length", 9999) < 100:
                 return PreflightResult.stop(
                     "Resume text is too short — likely a scanned image or empty file"
                 )
