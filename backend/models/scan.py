@@ -14,6 +14,7 @@ class Scan(Base):
     role_target = Column(String(256), nullable=True)
     sources_json = Column(Text, nullable=True)
     cursor = Column(Integer, default=0)
+    source_progress_json = Column(Text, nullable=True)  # {source: {done, total, status}}
     total_jobs_processed = Column(Integer, default=0)
     tokens_estimated = Column(Integer, nullable=True)
     tokens_actual = Column(Integer, nullable=True)

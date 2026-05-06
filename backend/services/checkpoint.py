@@ -1,21 +1,183 @@
-# Scan checkpoint logic — progress written to DB after each job so failure never loses work.
-# Resume scanning from cursor position on restart.
+"""
+Checkpoint system — scan progress written to DB after every completed job.
+Failure never loses work. On restart, scan resumes from cursor position.
 
+Per-source progress tracked separately so a blocked source doesn't
+prevent resuming work on other sources.
+"""
+import json
+import datetime
 from typing import Optional
 
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 
-class CheckpointService:
-    async def save(self, db, scan_id: int, cursor: int, status: str = "in_progress"):
-        from models.scan import Scan
-        scan = await db.get(Scan, scan_id)
-        if scan:
-            scan.cursor = cursor
-            scan.status = status
-            await db.commit()
+from models.scan import Scan
+from services.logger import get_logger
 
-    async def load(self, db, scan_id: int) -> Optional[dict]:
-        from models.scan import Scan
-        scan = await db.get(Scan, scan_id)
-        if scan:
-            return {"cursor": scan.cursor, "status": scan.status}
+logger = get_logger("checkpoint")
+
+
+# ---------------------------------------------------------------------------
+# Source progress helpers
+# ---------------------------------------------------------------------------
+
+def _load_source_progress(scan: Scan) -> dict:
+    if scan.source_progress_json:
+        return json.loads(scan.source_progress_json)
+    return {}
+
+
+def _dump_source_progress(progress: dict) -> str:
+    return json.dumps(progress)
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+async def init_scan(
+    db: AsyncSession,
+    scan_id: int,
+    sources: list[str],
+    tier: int,
+) -> None:
+    """
+    Called when a scan starts. Initialises per-source progress tracking.
+    Sets status → in_progress.
+    """
+    scan = await db.get(Scan, scan_id)
+    if not scan:
+        raise ValueError(f"Scan {scan_id} not found")
+
+    source_progress = {
+        source: {"done": 0, "total": tier, "status": "pending"}
+        for source in sources
+    }
+
+    scan.status = "in_progress"
+    scan.source_progress_json = _dump_source_progress(source_progress)
+    scan.cursor = 0
+    await db.commit()
+    logger.info("scan_initialised", scan_id=scan_id, sources=sources, tier=tier)
+
+
+async def save(
+    db: AsyncSession,
+    scan_id: int,
+    cursor: int,
+    source: Optional[str] = None,
+    jobs_done_for_source: Optional[int] = None,
+    source_status: Optional[str] = None,
+) -> None:
+    """
+    Write progress after each completed job. Called immediately — never batched.
+    cursor = index of last successfully processed job across all sources.
+    """
+    scan = await db.get(Scan, scan_id)
+    if not scan:
+        raise ValueError(f"Scan {scan_id} not found")
+
+    scan.cursor = cursor
+    scan.total_jobs_processed = cursor
+
+    if source and jobs_done_for_source is not None:
+        progress = _load_source_progress(scan)
+        if source in progress:
+            progress[source]["done"] = jobs_done_for_source
+            if source_status:
+                progress[source]["status"] = source_status
+        scan.source_progress_json = _dump_source_progress(progress)
+
+    await db.commit()
+
+
+async def mark_source_complete(
+    db: AsyncSession,
+    scan_id: int,
+    source: str,
+    jobs_scraped: int,
+) -> None:
+    scan = await db.get(Scan, scan_id)
+    if not scan:
+        return
+    progress = _load_source_progress(scan)
+    if source in progress:
+        progress[source]["done"] = jobs_scraped
+        progress[source]["status"] = "complete"
+    scan.source_progress_json = _dump_source_progress(progress)
+    await db.commit()
+    logger.info("source_complete", scan_id=scan_id, source=source, jobs=jobs_scraped)
+
+
+async def mark_source_blocked(
+    db: AsyncSession,
+    scan_id: int,
+    source: str,
+    reason: str,
+) -> None:
+    scan = await db.get(Scan, scan_id)
+    if not scan:
+        return
+    progress = _load_source_progress(scan)
+    if source in progress:
+        progress[source]["status"] = f"blocked:{reason}"
+    scan.source_progress_json = _dump_source_progress(progress)
+    await db.commit()
+    logger.warning("source_blocked", scan_id=scan_id, source=source, reason=reason)
+
+
+async def complete(db: AsyncSession, scan_id: int, tokens_actual: int, cost_usd: float) -> None:
+    """Mark scan as completed with final token/cost actuals."""
+    scan = await db.get(Scan, scan_id)
+    if not scan:
+        return
+    scan.status = "completed"
+    scan.completed_at = datetime.datetime.utcnow()
+    scan.tokens_actual = tokens_actual
+    scan.cost_usd_actual = cost_usd
+    await db.commit()
+    logger.info(
+        "scan_completed",
+        scan_id=scan_id,
+        tokens_actual=tokens_actual,
+        cost_usd=cost_usd,
+    )
+
+
+async def fail(db: AsyncSession, scan_id: int, reason: str) -> None:
+    """Mark scan as failed. Cursor is preserved — can be resumed."""
+    scan = await db.get(Scan, scan_id)
+    if not scan:
+        return
+    scan.status = "failed"
+    await db.commit()
+    logger.error("scan_failed", scan_id=scan_id, reason=reason)
+
+
+async def load(db: AsyncSession, scan_id: int) -> Optional[dict]:
+    """
+    Load checkpoint state. Returns None if scan doesn't exist.
+    Used on restart to resume from last cursor position.
+    """
+    scan = await db.get(Scan, scan_id)
+    if not scan:
         return None
+    return {
+        "scan_id": scan_id,
+        "status": scan.status,
+        "cursor": scan.cursor,
+        "total_jobs_processed": scan.total_jobs_processed,
+        "source_progress": _load_source_progress(scan),
+    }
+
+
+async def cancel(db: AsyncSession, scan_id: int) -> None:
+    """Graceful cancel — preserves checkpoint so scan can be inspected."""
+    scan = await db.get(Scan, scan_id)
+    if not scan:
+        return
+    scan.status = "cancelled"
+    scan.completed_at = datetime.datetime.utcnow()
+    await db.commit()
+    logger.info("scan_cancelled", scan_id=scan_id, cursor=scan.cursor)
