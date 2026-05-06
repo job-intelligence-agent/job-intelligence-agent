@@ -1,0 +1,22 @@
+{
+  "tier_1_security": [
+    "CrowdStrike", "Palo Alto Networks", "SentinelOne", "Darktrace",
+    "Cloudflare", "Okta", "CyberArk", "Rapid7", "Tenable", "Qualys",
+    "Fortinet", "Check Point", "Zscaler", "Lacework", "Wiz",
+    "Arctic Wolf", "Huntress", "Recorded Future", "Mandiant", "Secureworks"
+  ],
+  "tier_1_tech": [
+    "Google", "Microsoft", "Amazon", "Meta", "Apple", "Netflix",
+    "Uber", "Stripe", "Databricks", "Snowflake", "Figma", "Notion",
+    "Shopify", "Atlassian", "HashiCorp", "Datadog", "Elastic"
+  ],
+  "tier_1_finance": [
+    "Goldman Sachs", "JPMorgan", "Morgan Stanley", "BlackRock", "Citadel",
+    "Jane Street", "Two Sigma", "Bridgewater", "Visa", "Mastercard"
+  ],
+  "tier_1_defense": [
+    "Lockheed Martin", "Raytheon", "Northrop Grumman", "Booz Allen Hamilton",
+    "MITRE", "Leidos", "SAIC", "ManTech", "General Dynamics"
+  ],
+  "user_custom": []
+}
