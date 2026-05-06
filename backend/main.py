@@ -6,6 +6,7 @@ from config import settings
 from database import engine
 from services.logger import get_logger
 from api.routes import resume, scan, results, history
+from api.middleware.rate_limiter import RateLimiterMiddleware
 
 # Import all models so Alembic/metadata can see them
 import models  # noqa: F401
@@ -27,6 +28,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(RateLimiterMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[f"http://localhost:{settings.FRONTEND_PORT}"],
