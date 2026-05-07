@@ -20,6 +20,8 @@ _SCRAPER_MAP: dict[str, tuple] = {
     # ATS / company boards (structured JSON APIs)
     "greenhouse":     ("scrapers.greenhouse",     "GreenhouseScraper",  {}),
     "lever":          ("scrapers.lever",          "LeverScraper",       {}),
+    # Workday requires Playwright (JS-rendered). Omitted from default sources;
+    # only works outside WSL2. Register here for future native environments.
     "workday":        ("scrapers.workday",        "WorkdayScraper",     {}),
     # India market
     "naukri":         ("scrapers.naukri",         "NaukriScraper",      {}),

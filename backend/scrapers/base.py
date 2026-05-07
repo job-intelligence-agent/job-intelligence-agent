@@ -91,7 +91,7 @@ class BaseScraper(ABC):
                     resp = await client.get(url, headers=headers, params=params)
 
                 body = _decode_body(resp)
-                result = detect_block(resp.status_code, body, dict(resp.headers))
+                result = detect_block(resp.status_code, body, dict(resp.headers), api_call=api_call)
 
                 if result.blocked:
                     wait = result.retry_after_seconds or backoff_seconds(attempt)

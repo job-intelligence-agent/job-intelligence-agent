@@ -81,6 +81,7 @@ def inspect(
     status_code: int,
     body: str,
     headers: Optional[dict] = None,
+    api_call: bool = False,
 ) -> BlockResult:
     """
     Full block inspection. Call on every response before parsing.
@@ -89,6 +90,7 @@ def inspect(
         status_code: HTTP status code
         body:        response body text
         headers:     response headers dict (optional, improves detection)
+        api_call:    skip body-size check for JSON API responses (small but valid)
     """
     headers = headers or {}
 
@@ -108,8 +110,9 @@ def inspect(
             retry_after_seconds=retry_after,
         )
 
-    # 2. Body too small — almost certainly a block/redirect page
-    if len(body) < _MIN_REAL_BODY_BYTES:
+    # 2. Body too small — almost certainly a block/redirect page.
+    # Skip for API calls: JSON APIs legitimately return tiny bodies (e.g. "[]").
+    if not api_call and len(body) < _MIN_REAL_BODY_BYTES:
         return BlockResult.block(
             reason=f"Response body too small ({len(body)} bytes) — likely a block page",
             status_code=status_code,

@@ -17,13 +17,36 @@ RECENCY_HOURS = 72
 
 # ---------------------------------------------------------------------------
 # Company → Lever slug mapping
+# Slugs verified against Lever API (200 + non-empty response).
+# Lever slugs = lowercased company name, hyphens for spaces.
+# Netflix/Plaid/Atlassian are kept but return [] — companies still use Lever
+# but have no open roles; they'll be skipped at runtime.
 # ---------------------------------------------------------------------------
 
 COMPANY_SLUGS: dict[str, str] = {
-    # Verified 200 against Lever API
-    "Netflix": "netflix",
-    "Plaid": "plaid",
-    "Atlassian": "atlassian",
+    # Security / Identity
+    "Palantir":      "palantir",       # 31 security roles
+    "Saviynt":       "saviynt",        # 86 identity/security roles
+    "JumpCloud":     "jumpcloud",      # IAM/directory
+    # Cloud / Infrastructure
+    "Scaleway":      "scaleway",
+    "Neon":          "neon",
+    "Alloy":         "alloy",          # fintech/compliance
+    # AI / Data
+    "Mistral AI":    "mistral",
+    # Productivity / Observability
+    "LogRocket":     "logrocket",
+    "Cloudinary":    "cloudinary",
+    # Other tech
+    "Spotify":       "spotify",
+    "Zoox":          "zoox",
+    "Binance":       "binance",
+    "100ms":         "100ms",
+    "Plivo":         "plivo",
+    # Legacy — kept for backfill; return [] when company has no open roles
+    "Netflix":       "netflix",
+    "Plaid":         "plaid",
+    "Atlassian":     "atlassian",
 }
 
 
