@@ -21,34 +21,30 @@ RECENCY_HOURS = 72
 # ---------------------------------------------------------------------------
 
 COMPANY_TOKENS: dict[str, str] = {
-    # Security
-    "CrowdStrike": "crowdstrike",
-    "Palo Alto Networks": "paloaltonetworks",
-    "SentinelOne": "sentinelone",
-    "Cloudflare": "cloudflare",
-    "Okta": "okta",
-    "CyberArk": "cyberark",
-    "Rapid7": "rapid7",
-    "Tenable": "tenable",
-    "Qualys": "qualys",
-    "Zscaler": "zscaler",
-    "Lacework": "lacework",
-    "Wiz": "wiz",
-    "Arctic Wolf": "arcticwolf",
-    "Huntress": "huntresslabs",
-    # Tech
-    "Stripe": "stripe",
-    "Databricks": "databricks",
-    "Snowflake": "snowflake",
-    "Figma": "figma",
-    "Notion": "notion",
-    "Shopify": "shopify",
-    "Atlassian": "atlassian",
-    "HashiCorp": "hashicorp",
-    "Datadog": "datadog",
-    "Elastic": "elastic",
-    # Finance
-    "Visa": "visa",
+    # Pure-play security vendors — verified live on Greenhouse
+    "Recorded Future": "recordedfuture",    # threat intelligence
+    "Huntress": "huntress",                 # MDR / threat hunting
+    "Axonius": "axonius",                   # asset security
+    "Dragos": "dragos",                     # ICS/OT security
+    "Bugcrowd": "bugcrowd",                 # bug bounty / pen test
+    "Veracode": "veracode",                 # SAST/DAST
+    "Orca Security": "orcasecurity",        # cloud security
+    "Tanium": "tanium",                     # endpoint security
+    "BeyondTrust": "beyondtrust",           # PAM / identity security
+    "Netskope": "netskope",                 # SASE / cloud security
+    "Cybereason": "cybereason",             # EDR
+    "Cymulate": "cymulate",                 # BAS / red team
+    # Security-adjacent tech (large appsec/infra teams) — verified live
+    "Cloudflare": "cloudflare",             # network security + zero trust
+    "Okta": "okta",                         # identity + access management
+    "Zscaler": "zscaler",                   # zero trust / cloud proxy
+    "Abnormal Security": "abnormalsecurity",# email security + AI
+    "Rubrik": "rubrik",                     # data security
+    "Elastic": "elastic",                   # SIEM + security analytics
+    "GitLab": "gitlab",                     # devsecops
+    "Datadog": "datadog",                   # observability / security monitoring
+    "Databricks": "databricks",             # data + ML platform (ML security roles)
+    "Stripe": "stripe",                     # fintech (large fraud/security team)
 }
 
 
@@ -67,14 +63,17 @@ class GreenhouseScraper(BaseScraper):
         """
         Fetch up to `limit` jobs matching `role` across all configured companies.
         Prioritises jobs posted within the last 72 hours.
+        Caps each company at max(2, limit // len(tokens)) to ensure diversity.
         """
         self._rotate_fingerprint()
         fresh: list[dict] = []
         backfill: list[dict] = []
         cutoff = datetime.now(timezone.utc) - timedelta(hours=RECENCY_HOURS)
+        # Per-company cap: spread budget across companies, min 2, max 5
+        per_company_cap = max(2, min(5, limit // max(1, len(self._tokens))))
 
         for company, token in self._tokens.items():
-            if len(fresh) >= limit:
+            if len(fresh) + len(backfill) >= limit * 2:
                 break
 
             try:
@@ -88,12 +87,18 @@ class GreenhouseScraper(BaseScraper):
                 )
                 continue
 
+            company_fresh = 0
+            company_backfill = 0
             for job in company_jobs:
                 posted = _parse_posted_at(job.get("posted_at"))
                 if posted and posted >= cutoff:
-                    fresh.append(job)
+                    if company_fresh < per_company_cap:
+                        fresh.append(job)
+                        company_fresh += 1
                 else:
-                    backfill.append(job)
+                    if company_backfill < per_company_cap:
+                        backfill.append(job)
+                        company_backfill += 1
 
         # Combine: fresh first, then backfill if we haven't hit limit
         results = fresh[:limit]
@@ -107,6 +112,7 @@ class GreenhouseScraper(BaseScraper):
             source=self.source_name,
             role=role,
             limit=limit,
+            per_company_cap=per_company_cap,
             fresh=len(fresh),
             backfill_used=max(0, len(results) - len(fresh[:limit])),
             total=len(results),

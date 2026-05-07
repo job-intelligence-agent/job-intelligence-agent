@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, Float
+from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, Float, ForeignKey
 from database import Base
 import datetime
 
@@ -7,6 +7,7 @@ class Job(Base):
     __tablename__ = "jobs"
 
     id = Column(Integer, primary_key=True)
+    scan_id = Column(Integer, ForeignKey("scans.id"), nullable=True, index=True)
     source = Column(String(64), nullable=False)
     external_id = Column(String(256), nullable=True)
     title = Column(String(256), nullable=False)
@@ -23,3 +24,6 @@ class Job(Base):
     salary_max = Column(Float, nullable=True)
     salary_currency = Column(String(8), nullable=True)
     is_duplicate = Column(Boolean, default=False)
+    is_remote = Column(Boolean, nullable=True)
+    is_stale = Column(Boolean, default=False)
+    match_score = Column(Float, nullable=True)

@@ -41,7 +41,7 @@ Be precise — extract only what is explicitly stated, never infer or fabricate.
 EXTRACTION_PROMPT = """Extract structured data from this resume text.
 
 Return a JSON object with exactly these fields:
-{
+{{
   "title": "most recent or current job title (string)",
   "skills": ["list", "of", "technical", "skills", "tools", "languages", "frameworks"],
   "years_experience": <total years of professional experience as integer>,
@@ -49,7 +49,7 @@ Return a JSON object with exactly these fields:
   "companies": ["list", "of", "company", "names"],
   "certifications": ["list", "of", "certifications", "if any"],
   "project_descriptions": ["brief 1-sentence summary of each notable project"]
-}
+}}
 
 Rules:
 - skills: extract only technical skills (tools, languages, frameworks, platforms). No soft skills.
@@ -62,6 +62,40 @@ Resume text:
 {resume_text}"""
 
 _PROMPT_HASH = prompt_version_hash(EXTRACTION_PROMPT)
+
+# ---------------------------------------------------------------------------
+# Role suggestion prompt — Option C
+# ---------------------------------------------------------------------------
+
+ROLE_SUGGEST_SYSTEM = """You are a career advisor. Suggest job roles a candidate is qualified for.
+Return only valid JSON. Be specific and realistic — only suggest roles the profile genuinely supports."""
+
+ROLE_SUGGEST_PROMPT = """Based on this professional profile, suggest exactly 3 job roles this person could target next.
+
+Profile:
+- Current title: {title}
+- Skills: {skills}
+- Years of experience: {years_experience}
+- Education: {education}
+- Certifications: {certifications}
+
+Return a JSON array with exactly 3 objects:
+[
+  {{
+    "role": "exact job title to search for",
+    "rationale": "1-2 sentences explaining why this fits their background",
+    "confidence": "high" or "medium"
+  }}
+]
+
+Rules:
+- Suggest roles that are realistic next steps given their background
+- Make role titles specific enough to be useful as job search queries
+- Order from best fit to stretch goal
+- No soft-skill roles, no management unless their profile supports it
+- Return raw JSON only, no markdown"""
+
+_ROLE_SUGGEST_PROMPT_HASH = prompt_version_hash(ROLE_SUGGEST_PROMPT)
 
 
 class ResumeAgent(BaseAgent):
@@ -206,6 +240,68 @@ class ResumeAgent(BaseAgent):
         if not text:
             raise AgentError("DOCX file appears to be empty.")
         return text
+
+    # ------------------------------------------------------------------
+    # Role suggestions (Option C)
+    # ------------------------------------------------------------------
+
+    async def suggest_roles(self, profile: dict, db: AsyncSession) -> list[dict]:
+        """
+        Infer 2-3 plausible target roles from the parsed resume profile.
+        Cached for 14 days per (profile_hash, prompt_version).
+        """
+        cache_key = make_cache_key(
+            "role_suggestions",
+            content_key(json.dumps(profile, sort_keys=True)),
+        )
+        cached = await cache_get(db, cache_key, settings.LLM_MODEL, _ROLE_SUGGEST_PROMPT_HASH)
+        if cached:
+            self.logger.info("role_suggestions_cache_hit")
+            return json.loads(cached)
+
+        messages = [
+            {"role": "system", "content": ROLE_SUGGEST_SYSTEM},
+            {
+                "role": "user",
+                "content": ROLE_SUGGEST_PROMPT.format(
+                    title=profile.get("title", "Unknown"),
+                    skills=", ".join(profile.get("skills", [])[:20]),
+                    years_experience=profile.get("years_experience", 0),
+                    education=profile.get("education", "Not specified"),
+                    certifications=", ".join(profile.get("certifications", [])) or "None",
+                ),
+            },
+        ]
+
+        raw, _ = await self.llm_call(
+            messages=messages,
+            operation="role_suggest",
+            temperature=0.4,
+            max_tokens=600,
+            role="resume_parser",
+        )
+
+        suggestions = self.parse_json(raw)
+        if not isinstance(suggestions, list):
+            suggestions = []
+
+        # Normalise and cap at 3
+        result = []
+        for s in suggestions[:3]:
+            if isinstance(s, dict) and s.get("role"):
+                result.append({
+                    "role": str(s["role"]),
+                    "rationale": str(s.get("rationale", "")),
+                    "confidence": s.get("confidence", "medium"),
+                })
+
+        await cache_set(
+            db, cache_key, settings.LLM_MODEL, _ROLE_SUGGEST_PROMPT_HASH,
+            json.dumps(result), ttl_days=14,
+        )
+
+        self.logger.info("role_suggestions_generated", count=len(result))
+        return result
 
     # ------------------------------------------------------------------
     # LLM extraction

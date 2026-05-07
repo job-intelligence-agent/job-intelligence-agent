@@ -59,6 +59,7 @@ async def start_scan(
     scan = Scan(
         tier=req.tier,
         role_target=req.role_target,
+        role_target_source=req.role_target_source or "current_background",
         sources_json=json.dumps(req.sources),
         status="pending",
     )
@@ -112,6 +113,53 @@ async def get_status(
         completed_at=scan.completed_at,
         source_progress=source_progress,
     )
+
+
+# ---------------------------------------------------------------------------
+# Resume interrupted scan
+# ---------------------------------------------------------------------------
+
+@router.post("/{scan_id}/resume", response_model=ScanStartResponse)
+async def resume_scan(
+    scan_id: int,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Resume a failed or cancelled scan from its last checkpoint cursor.
+    Only allowed if the scan failed/cancelled within the last 24 hours.
+    """
+    import datetime
+    scan = await _get_scan_or_404(db, scan_id)
+
+    if scan.status not in ("failed", "cancelled"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Scan {scan_id} is in '{scan.status}' state — can only resume failed or cancelled scans.",
+        )
+
+    cutoff = datetime.datetime.utcnow() - datetime.timedelta(hours=24)
+    if scan.triggered_at and scan.triggered_at < cutoff:
+        raise HTTPException(
+            status_code=409,
+            detail="Scan is older than 24 hours — start a fresh scan instead.",
+        )
+
+    import json as _json
+    sources = _json.loads(scan.sources_json) if scan.sources_json else ["greenhouse", "lever"]
+    scan.status = "pending"
+    await db.commit()
+
+    await scan_started()
+    background_tasks.add_task(
+        _run_pipeline_background,
+        scan_id=scan_id,
+        tier=scan.tier,
+        role_target=scan.role_target or "",
+        sources=sources,
+    )
+    logger.info("scan_resumed", scan_id=scan_id, cursor=scan.cursor)
+    return ScanStartResponse(scan_id=scan_id, status="resumed")
 
 
 # ---------------------------------------------------------------------------

@@ -1,212 +1,423 @@
-import { useState, useEffect, useCallback } from "react";
-import client from "../api/client";
+import { useState, useEffect } from "react"
+import { motion, AnimatePresence } from "framer-motion"
+import client from "../api/client"
+import { Card, SectionHeader, AnimBar, NumberTicker } from "../components/ui"
 
 interface Estimate {
-  tokens_estimated: number;
-  cost_usd_estimated: number;
-  time_minutes_estimated: number;
+  tokens_estimated: number
+  cost_usd_estimated: number
+  time_minutes_estimated: number
 }
 
 interface RateStatus {
-  active_scans: number;
-  cooldown_remaining_seconds: number;
-  can_start_scan: boolean;
+  active_scans: number
+  cooldown_remaining_seconds: number
+  can_start_scan: boolean
 }
 
 const TIERS = [
-  { tier: 20, label: "Quick", time: "~5 min", desc: "20 jobs across key sources" },
-  { tier: 50, label: "Standard", time: "~15 min", desc: "50 jobs, full source sweep" },
-  { tier: 100, label: "Deep", time: "~30 min", desc: "100 jobs, maximum coverage" },
-];
+  { tier: 20, label: "Quick", time: "~5 min", desc: "20 jobs · fast market pulse", icon: "⚡", color: "#4a90e2" },
+  { tier: 50, label: "Standard", time: "~15 min", desc: "50 jobs · full source sweep", icon: "◎", color: "#34c759" },
+  { tier: 100, label: "Deep", time: "~30 min", desc: "100 jobs · maximum coverage", icon: "◈", color: "#bf5af2" },
+]
 
-const SOURCES = ["greenhouse", "lever", "indeed", "naukri", "workday"];
+const SOURCES = [
+  { id: "greenhouse", label: "Greenhouse", icon: "🌱" },
+  { id: "lever", label: "Lever", icon: "⚙️" },
+  { id: "indeed", label: "Indeed", icon: "🔍" },
+  { id: "naukri", label: "Naukri", icon: "🌏" },
+  { id: "workday", label: "Workday", icon: "💼" },
+]
 
-export default function Scan() {
-  const [tier, setTier] = useState(50);
-  const [role, setRole] = useState("");
-  const [sources, setSources] = useState<string[]>(SOURCES);
-  const [estimate, setEstimate] = useState<Estimate | null>(null);
-  const [rateStatus, setRateStatus] = useState<RateStatus | null>(null);
-  const [scanId, setScanId] = useState<number | null>(null);
-  const [scanStatus, setScanStatus] = useState<string | null>(null);
-  const [progress, setProgress] = useState<number>(0);
-  const [error, setError] = useState<string | null>(null);
-  const [starting, setStarting] = useState(false);
+const STAGES: Record<string, { label: string; pct: number; icon: string }> = {
+  init:                 { label: "Initialising",         pct: 3,   icon: "◎" },
+  scraping:             { label: "Scraping job boards",  pct: 15,  icon: "⟳" },
+  processing:           { label: "Deduplicating",        pct: 40,  icon: "◈" },
+  extracting_skills:    { label: "Extracting skills",    pct: 55,  icon: "◇" },
+  scoring_displacement: { label: "Scoring AI risk",      pct: 68,  icon: "⚡" },
+  gap_analysis:         { label: "Analysing gaps",       pct: 82,  icon: "△" },
+  building_report:      { label: "Building report",      pct: 93,  icon: "◻" },
+  completed:            { label: "Complete",             pct: 100, icon: "✓" },
+}
 
-  // Load estimate when tier changes
-  useEffect(() => {
-    client.get(`/scan/estimate?tier=${tier}`)
-      .then(r => setEstimate(r.data))
-      .catch(() => setEstimate(null));
-  }, [tier]);
+function stageInfo(stage: string | undefined, status: string | null, jobs: number, tier: number) {
+  if (status === "completed") return STAGES.completed
+  if (status === "failed") return { label: "Failed", pct: 0, icon: "✕" }
+  if (!stage) return { label: "Starting…", pct: 1, icon: "◎" }
+  const cfg = STAGES[stage]
+  if (!cfg) return { label: stage, pct: 0, icon: "◎" }
+  if (stage === "scraping" && tier > 0) {
+    const sp = Math.min(jobs / tier, 1)
+    const pct = Math.round(cfg.pct + sp * (STAGES.processing.pct - cfg.pct - 1))
+    return { label: cfg.label, pct, icon: cfg.icon }
+  }
+  return cfg
+}
 
-  // Poll rate-limit status
-  useEffect(() => {
-    const load = () => client.get("/scan/status").then(r => setRateStatus(r.data)).catch(() => {});
-    load();
-    const iv = setInterval(load, 5000);
-    return () => clearInterval(iv);
-  }, []);
-
-  // Poll scan status when running
-  useEffect(() => {
-    if (!scanId || scanStatus === "completed" || scanStatus === "failed" || scanStatus === "cancelled") return;
-    const iv = setInterval(async () => {
-      try {
-        const r = await client.get(`/scan/${scanId}/status`);
-        setScanStatus(r.data.status);
-        setProgress(r.data.total_jobs_processed || 0);
-      } catch {
-        // ignore
-      }
-    }, 2000);
-    return () => clearInterval(iv);
-  }, [scanId, scanStatus]);
-
-  const toggleSource = (s: string) => {
-    setSources(prev => prev.includes(s) ? prev.filter(x => x !== s) : [...prev, s]);
-  };
-
-  const startScan = async () => {
-    setError(null);
-    setStarting(true);
-    try {
-      const r = await client.post("/scan/start", { tier, role_target: role || null, sources });
-      setScanId(r.data.scan_id);
-      setScanStatus("started");
-      setProgress(0);
-    } catch (e: any) {
-      setError(e?.response?.data?.detail || e?.message || "Failed to start scan");
-    } finally {
-      setStarting(false);
-    }
-  };
-
-  const canStart = rateStatus?.can_start_scan && sources.length > 0 && !starting;
+// ─── Pipeline stage viz ───────────────────────────────────────────────────────
+function PipelineViz({ currentStage, status }: { currentStage?: string; status: string | null }) {
+  const stages = Object.entries(STAGES).filter(([k]) => k !== "completed")
+  const currentIdx = stages.findIndex(([k]) => k === currentStage)
 
   return (
-    <div className="max-w-3xl mx-auto">
-      <h1 className="text-2xl font-bold mb-6">Configure Scan</h1>
+    <div style={{ display: "flex", alignItems: "center", gap: 0, overflowX: "auto", padding: "4px 0" }}>
+      {stages.map(([key, s], i) => {
+        const done = i < currentIdx || status === "completed"
+        const active = i === currentIdx && status !== "completed" && status !== "failed"
+        return (
+          <div key={key} style={{ display: "flex", alignItems: "center", flexShrink: 0 }}>
+            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4 }}>
+              <motion.div
+                animate={active ? { scale: [1, 1.15, 1], boxShadow: ["0 0 0px rgba(74,144,226,0)", "0 0 12px rgba(74,144,226,0.5)", "0 0 0px rgba(74,144,226,0)"] } : {}}
+                transition={active ? { repeat: Infinity, duration: 1.8 } : {}}
+                style={{
+                  width: 28, height: 28, borderRadius: "50%", fontSize: 12,
+                  display: "flex", alignItems: "center", justifyContent: "center",
+                  background: done ? "var(--ap-green)" : active ? "var(--ap-blue)" : "var(--surface-3)",
+                  color: done || active ? "#fff" : "var(--ink-4)",
+                  border: `1px solid ${done ? "transparent" : active ? "rgba(74,144,226,0.5)" : "var(--border)"}`,
+                  transition: "all 0.3s ease",
+                }}
+              >
+                {done ? "✓" : s.icon}
+              </motion.div>
+              <span style={{
+                fontSize: 9, color: active ? "var(--ap-blue)" : done ? "var(--ap-green)" : "var(--ink-4)",
+                fontWeight: 600, textAlign: "center", maxWidth: 52, textTransform: "uppercase", letterSpacing: "0.06em",
+              }}>{s.label}</span>
+            </div>
+            {i < stages.length - 1 && (
+              <div style={{
+                width: 32, height: 1, margin: "0 2px", marginBottom: 18,
+                background: i < currentIdx || status === "completed"
+                  ? "var(--ap-green)" : "var(--border)",
+                transition: "background 0.4s ease",
+              }} />
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+// ─── Main page ────────────────────────────────────────────────────────────────
+export default function Scan() {
+  const [tier, setTier] = useState(50)
+  const [role, setRole] = useState(() => localStorage.getItem("jia_role_target") || "")
+  const [roleSource] = useState(() => localStorage.getItem("jia_role_target_source") || "current_background")
+  const [sources, setSources] = useState(["greenhouse", "lever", "indeed", "naukri", "workday"])
+  const [estimate, setEstimate] = useState<Estimate | null>(null)
+  const [rateStatus, setRateStatus] = useState<RateStatus | null>(null)
+  const [scanId, setScanId] = useState<number | null>(null)
+  const [scanStatus, setScanStatus] = useState<string | null>(null)
+  const [jobsProcessed, setJobsProcessed] = useState(0)
+  const [currentStage, setCurrentStage] = useState<string | undefined>()
+  const [error, setError] = useState<string | null>(null)
+  const [starting, setStarting] = useState(false)
+
+  useEffect(() => {
+    client.get(`/scan/estimate?tier=${tier}`).then(r => setEstimate(r.data)).catch(() => {})
+  }, [tier])
+
+  useEffect(() => {
+    const load = () => client.get("/scan/status").then(r => setRateStatus(r.data)).catch(() => {})
+    load()
+    const iv = setInterval(load, 5000)
+    return () => clearInterval(iv)
+  }, [])
+
+  useEffect(() => {
+    if (!scanId || ["completed", "failed", "cancelled"].includes(scanStatus || "")) return
+    const iv = setInterval(async () => {
+      try {
+        const r = await client.get(`/scan/${scanId}/status`)
+        setScanStatus(r.data.status)
+        setJobsProcessed(r.data.total_jobs_processed || 0)
+        setCurrentStage(r.data.source_progress?.current_stage)
+      } catch {}
+    }, 2000)
+    return () => clearInterval(iv)
+  }, [scanId, scanStatus])
+
+  const toggleSource = (s: string) =>
+    setSources(prev => prev.includes(s) ? prev.filter(x => x !== s) : [...prev, s])
+
+  const startScan = async () => {
+    setError(null); setStarting(true)
+    try {
+      const r = await client.post("/scan/start", {
+        tier, role_target: role || null, role_target_source: roleSource, sources,
+      })
+      setScanId(r.data.scan_id)
+      setScanStatus("started")
+      setJobsProcessed(0)
+      setCurrentStage(undefined)
+    } catch (e: any) {
+      setError(e?.response?.data?.detail || e?.message || "Failed to start scan")
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  const canStart = rateStatus?.can_start_scan && sources.length > 0 && !starting
+  const si = stageInfo(currentStage, scanStatus, jobsProcessed, tier)
+  const isRunning = scanId && !["completed", "failed", "cancelled"].includes(scanStatus || "")
+
+  return (
+    <div style={{ maxWidth: 920, margin: "0 auto", width: "100%" }}>
+      <div style={{ textAlign: "center", marginBottom: 48 }}>
+        <h1 style={{ fontSize: 40, fontWeight: 800, color: "var(--ink-1)", letterSpacing: "-1px", marginBottom: 10 }}>
+          Configure Scan
+        </h1>
+        <p style={{ fontSize: 15, color: "var(--ink-3)" }}>Set your target, pick a depth, and let the agent do the work.</p>
+      </div>
+
+      {/* Role banner */}
+      <AnimatePresence>
+        {role ? (
+          <motion.div
+            key="role"
+            initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }}
+            style={{
+              marginBottom: 24, padding: "12px 16px", borderRadius: 12,
+              background: "rgba(74,144,226,0.07)", border: "1px solid rgba(74,144,226,0.2)",
+              display: "flex", alignItems: "center", justifyContent: "space-between",
+            }}
+          >
+            <div style={{ fontSize: 13 }}>
+              <span style={{ color: "var(--ink-3)" }}>Targeting </span>
+              <span style={{ color: "var(--ink-1)", fontWeight: 600 }}>"{role}"</span>
+              {roleSource === "agent_suggested" && (
+                <span style={{ marginLeft: 8, fontSize: 11, color: "var(--ap-purple)" }}>agent suggested</span>
+              )}
+            </div>
+            <a href="/" style={{ fontSize: 11, color: "var(--ap-blue)", textDecoration: "none" }}>Change →</a>
+          </motion.div>
+        ) : (
+          <motion.div
+            key="no-role"
+            initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }}
+            style={{
+              marginBottom: 24, padding: "12px 16px", borderRadius: 12,
+              background: "rgba(255,159,10,0.07)", border: "1px solid rgba(255,159,10,0.2)",
+              fontSize: 12, color: "var(--ap-orange)",
+            }}
+          >
+            No role target set — searching broadly.{" "}
+            <a href="/" style={{ color: "inherit", fontWeight: 600 }}>Upload resume to set one →</a>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Tier selection */}
-      <div className="grid grid-cols-3 gap-4 mb-6">
-        {TIERS.map(t => (
-          <div
-            key={t.tier}
-            onClick={() => setTier(t.tier)}
-            className={`border rounded-xl p-6 cursor-pointer transition-colors ${
-              tier === t.tier ? "border-blue-500 bg-blue-950/20" : "border-gray-700 hover:border-gray-500"
-            }`}
-          >
-            <h2 className="text-lg font-semibold">{t.label}</h2>
-            <p className="text-gray-400 text-sm mt-1">{t.tier} jobs · {t.time}</p>
-            <p className="text-gray-500 text-xs mt-2">{t.desc}</p>
-          </div>
-        ))}
-      </div>
-
-      {/* Role target */}
-      <div className="mb-4">
-        <label className="block text-sm text-gray-400 mb-1">Role target (optional)</label>
-        <input
-          type="text"
-          value={role}
-          onChange={e => setRole(e.target.value)}
-          placeholder="e.g. Security Engineer, ML Engineer"
-          className="w-full bg-gray-900 border border-gray-700 rounded-lg px-4 py-2 text-sm text-gray-100 focus:border-blue-500 focus:outline-none"
-        />
-      </div>
-
-      {/* Sources */}
-      <div className="mb-6">
-        <label className="block text-sm text-gray-400 mb-2">Sources</label>
-        <div className="flex flex-wrap gap-2">
-          {SOURCES.map(s => (
-            <button
-              key={s}
-              onClick={() => toggleSource(s)}
-              className={`px-3 py-1 rounded-full text-xs border transition-colors ${
-                sources.includes(s)
-                  ? "bg-blue-900/50 border-blue-700 text-blue-300"
-                  : "bg-gray-900 border-gray-700 text-gray-500"
-              }`}
+      <div style={{ marginBottom: 36 }}>
+        <div style={{ fontSize: 11, fontWeight: 700, color: "var(--ink-4)", textTransform: "uppercase", letterSpacing: "0.12em", marginBottom: 16 }}>
+          Scan depth
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 16 }}>
+          {TIERS.map(t => (
+            <motion.div
+              key={t.tier}
+              onClick={() => setTier(t.tier)}
+              whileHover={{ y: -3 }}
+              whileTap={{ scale: 0.98 }}
+              style={{
+                padding: "28px 24px", borderRadius: 20, cursor: "pointer",
+                background: tier === t.tier ? `${t.color}0e` : "var(--surface-1)",
+                border: `1px solid ${tier === t.tier ? `${t.color}40` : "var(--border)"}`,
+                boxShadow: tier === t.tier ? `0 0 40px ${t.color}18, 0 0 0 1px ${t.color}28` : "var(--shadow-card)",
+                transition: "all 0.18s ease",
+              }}
             >
-              {s}
-            </button>
+              <div style={{ fontSize: 30, marginBottom: 14 }}>{t.icon}</div>
+              <div style={{ fontSize: 18, fontWeight: 700, color: tier === t.tier ? t.color : "var(--ink-1)", marginBottom: 6 }}>
+                {t.label}
+              </div>
+              <div style={{ fontSize: 13, color: "var(--ink-3)", marginBottom: 6 }}>{t.time}</div>
+              <div style={{ fontSize: 12, color: "var(--ink-4)" }}>{t.desc}</div>
+            </motion.div>
           ))}
+        </div>
+      </div>
+
+      {/* Role input + sources row */}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 20, marginBottom: 24, alignItems: "start" }}>
+        <div>
+          <div style={{ fontSize: 11, fontWeight: 700, color: "var(--ink-4)", textTransform: "uppercase", letterSpacing: "0.1em", marginBottom: 8 }}>
+            Role override (optional)
+          </div>
+          <input className="inp" value={role} onChange={e => setRole(e.target.value)}
+            placeholder="e.g. Security Engineer, ML Engineer" />
+        </div>
+        <div>
+          <div style={{ fontSize: 11, fontWeight: 700, color: "var(--ink-4)", textTransform: "uppercase", letterSpacing: "0.1em", marginBottom: 8 }}>
+            Sources
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+            {SOURCES.map(s => (
+              <motion.button
+                key={s.id}
+                onClick={() => toggleSource(s.id)}
+                whileTap={{ scale: 0.95 }}
+                style={{
+                  padding: "5px 10px", borderRadius: 999, fontSize: 11, fontWeight: 500,
+                  background: sources.includes(s.id) ? "rgba(74,144,226,0.12)" : "var(--surface-2)",
+                  border: `1px solid ${sources.includes(s.id) ? "rgba(74,144,226,0.3)" : "var(--border)"}`,
+                  color: sources.includes(s.id) ? "var(--ap-blue)" : "var(--ink-3)",
+                  cursor: "pointer", transition: "all 0.15s ease",
+                  display: "flex", alignItems: "center", gap: 5,
+                }}
+              >
+                <span>{s.icon}</span> {s.label}
+              </motion.button>
+            ))}
+          </div>
         </div>
       </div>
 
       {/* Cost estimate */}
       {estimate && (
-        <div className="mb-6 p-4 bg-gray-900 border border-gray-800 rounded-lg text-sm">
-          <div className="flex gap-8">
-            <div>
-              <span className="text-gray-500">Est. tokens</span>
-              <p className="text-gray-100 font-mono">{estimate.tokens_estimated.toLocaleString()}</p>
+        <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}
+          style={{
+            marginBottom: 24, padding: "14px 18px", borderRadius: 14,
+            background: "var(--surface-1)", border: "1px solid var(--border)",
+            display: "flex", gap: 36,
+          }}
+        >
+          {[
+            { label: "Tokens", value: estimate.tokens_estimated.toLocaleString(), mono: true },
+            { label: "Est. cost", value: `$${estimate.cost_usd_estimated.toFixed(3)}`, mono: true },
+            { label: "Est. time", value: `${estimate.time_minutes_estimated} min`, mono: true },
+          ].map(stat => (
+            <div key={stat.label}>
+              <div style={{ fontSize: 10, color: "var(--ink-4)", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.1em", marginBottom: 4 }}>
+                {stat.label}
+              </div>
+              <div style={{ fontSize: 16, fontWeight: 700, fontFamily: "JetBrains Mono", color: "var(--ink-1)" }}>
+                {stat.value}
+              </div>
             </div>
-            <div>
-              <span className="text-gray-500">Est. cost</span>
-              <p className="text-gray-100 font-mono">${estimate.cost_usd_estimated.toFixed(3)}</p>
-            </div>
-            <div>
-              <span className="text-gray-500">Est. time</span>
-              <p className="text-gray-100 font-mono">{estimate.time_minutes_estimated} min</p>
-            </div>
-          </div>
-        </div>
+          ))}
+        </motion.div>
       )}
 
       {/* Rate limit warning */}
       {rateStatus && !rateStatus.can_start_scan && (
-        <div className="mb-4 p-3 bg-yellow-950/50 border border-yellow-800 rounded-lg text-yellow-300 text-sm">
+        <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}
+          style={{
+            marginBottom: 16, padding: "12px 16px", borderRadius: 12,
+            background: "rgba(255,159,10,0.08)", border: "1px solid rgba(255,159,10,0.2)",
+            color: "var(--ap-orange)", fontSize: 12,
+          }}
+        >
           {rateStatus.active_scans > 0
-            ? "A scan is already running."
-            : `Cooldown active — ${rateStatus.cooldown_remaining_seconds}s remaining.`}
-        </div>
+            ? "A scan is already running. Please wait for it to finish."
+            : `Cooldown active — ${rateStatus.cooldown_remaining_seconds}s remaining`}
+        </motion.div>
       )}
-
-      {/* Start button */}
-      <button
-        onClick={startScan}
-        disabled={!canStart}
-        className={`px-6 py-3 rounded-lg font-medium transition-colors ${
-          canStart
-            ? "bg-blue-600 hover:bg-blue-700 text-white"
-            : "bg-gray-800 text-gray-600 cursor-not-allowed"
-        }`}
-      >
-        {starting ? "Starting…" : "Start Scan"}
-      </button>
 
       {error && (
-        <div className="mt-4 p-4 bg-red-950/50 border border-red-800 rounded-lg text-red-300 text-sm">
-          {error}
-        </div>
+        <div style={{
+          marginBottom: 16, padding: "12px 16px", borderRadius: 12,
+          background: "rgba(255,59,48,0.08)", border: "1px solid rgba(255,59,48,0.25)",
+          color: "var(--ap-red)", fontSize: 13,
+        }}>{error}</div>
       )}
 
-      {/* Live status */}
-      {scanId && (
-        <div className="mt-6 p-6 bg-gray-900 border border-gray-800 rounded-xl">
-          <div className="flex items-center justify-between mb-3">
-            <span className="text-sm text-gray-400">Scan #{scanId}</span>
-            <span className={`text-xs px-2 py-1 rounded-full font-medium ${
-              scanStatus === "completed" ? "bg-green-900/50 text-green-400" :
-              scanStatus === "failed" ? "bg-red-900/50 text-red-400" :
-              "bg-blue-900/50 text-blue-400"
-            }`}>
-              {scanStatus}
-            </span>
-          </div>
-          <p className="text-sm text-gray-400">Jobs processed: <span className="text-gray-100">{progress}</span></p>
+      <motion.button
+        className="btn-primary"
+        onClick={startScan}
+        disabled={!canStart}
+        whileTap={canStart ? { scale: 0.97 } : undefined}
+        style={{ fontSize: 14, padding: "12px 28px" }}
+      >
+        {starting ? "Starting…" : "Start Scan →"}
+      </motion.button>
 
-          {scanStatus === "completed" && (
-            <a href="/results" className="mt-4 inline-block px-4 py-2 bg-green-700 hover:bg-green-600 rounded-lg text-sm transition-colors">
-              View Results →
-            </a>
-          )}
-        </div>
-      )}
+      {/* Live status card */}
+      <AnimatePresence>
+        {scanId && (
+          <motion.div
+            key="live"
+            initial={{ opacity: 0, y: 16 }}
+            animate={{ opacity: 1, y: 0 }}
+            style={{ marginTop: 28 }}
+          >
+            <Card className="p-6">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 20 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <span style={{ fontSize: 14, fontWeight: 700, color: "var(--ink-1)" }}>Scan #{scanId}</span>
+                  {isRunning && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: "var(--ap-blue)" }}>
+                      <motion.div
+                        animate={{ opacity: [1, 0.3, 1] }}
+                        transition={{ repeat: Infinity, duration: 1.2 }}
+                        style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--ap-blue)" }}
+                      />
+                      live
+                    </div>
+                  )}
+                </div>
+                <span style={{
+                  padding: "3px 10px", borderRadius: 999, fontSize: 11, fontWeight: 600,
+                  background: scanStatus === "completed" ? "rgba(52,199,89,0.12)"
+                    : scanStatus === "failed" ? "rgba(255,59,48,0.12)" : "rgba(74,144,226,0.12)",
+                  color: scanStatus === "completed" ? "var(--ap-green)"
+                    : scanStatus === "failed" ? "var(--ap-red)" : "var(--ap-blue)",
+                }}>{scanStatus}</span>
+              </div>
+
+              {/* Progress bar */}
+              <div style={{ marginBottom: 8, display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--ink-3)" }}>
+                <span>{si.label}</span>
+                <span style={{ fontFamily: "JetBrains Mono", color: "var(--ink-1)" }}>{si.pct}%</span>
+              </div>
+              <div style={{ marginBottom: 20 }}>
+                <div className="progress-track" style={{ height: 6 }}>
+                  <motion.div
+                    className="progress-fill"
+                    style={{ height: 6,
+                      background: scanStatus === "failed" ? "var(--ap-red)"
+                        : scanStatus === "completed" ? "var(--ap-green)"
+                        : "linear-gradient(90deg, var(--ap-blue), #7ab8ff)"
+                    }}
+                    animate={{ width: `${si.pct}%` }}
+                    transition={{ duration: 0.6 }}
+                  />
+                </div>
+              </div>
+
+              {/* Pipeline visualization */}
+              <div style={{ marginBottom: 16, overflowX: "auto" }}>
+                <PipelineViz currentStage={currentStage} status={scanStatus} />
+              </div>
+
+              <div style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                {jobsProcessed} job{jobsProcessed !== 1 ? "s" : ""} processed
+              </div>
+
+              {scanStatus === "completed" && (
+                <motion.div
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  style={{ display: "flex", gap: 10, marginTop: 20 }}
+                >
+                  <a href={`/results?scan=${scanId}`} className="btn-primary" style={{ textDecoration: "none" }}>
+                    Results →
+                  </a>
+                  <a href={`/displacement?scan=${scanId}`} className="btn-secondary" style={{ textDecoration: "none" }}>
+                    Displacement
+                  </a>
+                  <a href={`/gaps?scan=${scanId}`} className="btn-secondary" style={{ textDecoration: "none" }}>
+                    Gap Analysis
+                  </a>
+                </motion.div>
+              )}
+            </Card>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
-  );
+  )
 }

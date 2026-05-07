@@ -127,6 +127,17 @@ async def mark_source_blocked(
     logger.warning("source_blocked", scan_id=scan_id, source=source, reason=reason)
 
 
+async def set_stage(db: AsyncSession, scan_id: int, stage: str) -> None:
+    """Write current pipeline stage into source_progress_json for live UI polling."""
+    scan = await db.get(Scan, scan_id)
+    if not scan:
+        return
+    progress = _load_source_progress(scan)
+    progress["current_stage"] = stage
+    scan.source_progress_json = _dump_source_progress(progress)
+    await db.commit()
+
+
 async def complete(db: AsyncSession, scan_id: int, tokens_actual: int, cost_usd: float) -> None:
     """Mark scan as completed with final token/cost actuals."""
     scan = await db.get(Scan, scan_id)
@@ -136,6 +147,10 @@ async def complete(db: AsyncSession, scan_id: int, tokens_actual: int, cost_usd:
     scan.completed_at = datetime.datetime.utcnow()
     scan.tokens_actual = tokens_actual
     scan.cost_usd_actual = cost_usd
+    # Update stage to "completed" so live progress bar shows 100%
+    progress = _load_source_progress(scan)
+    progress["current_stage"] = "completed"
+    scan.source_progress_json = _dump_source_progress(progress)
     await db.commit()
     logger.info(
         "scan_completed",
@@ -151,6 +166,10 @@ async def fail(db: AsyncSession, scan_id: int, reason: str) -> None:
     if not scan:
         return
     scan.status = "failed"
+    scan.error_message = reason[:1000] if reason else None
+    progress = _load_source_progress(scan)
+    progress["current_stage"] = "failed"
+    scan.source_progress_json = _dump_source_progress(progress)
     await db.commit()
     logger.error("scan_failed", scan_id=scan_id, reason=reason)
 

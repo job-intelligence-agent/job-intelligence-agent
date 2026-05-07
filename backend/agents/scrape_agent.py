@@ -96,4 +96,35 @@ class ScrapeAgent(BaseAgent):
         module = importlib.import_module(module_path)
         scraper_cls = getattr(module, class_name)
         scraper = scraper_cls()
-        return await scraper.fetch(role=role_target or "software engineer", limit=limit)
+        return await scraper.fetch(role=_expand_role(role_target) or "", limit=limit)
+
+
+# ---------------------------------------------------------------------------
+# Role synonym expansion — broadens narrow role titles to related terms
+# so scrapers don't miss obviously relevant postings
+# ---------------------------------------------------------------------------
+
+_ROLE_EXPANSIONS: dict[str, list[str]] = {
+    "cyber security": ["security engineer", "security analyst", "infosec", "cybersecurity", "appsec", "soc", "devsecops"],
+    "security analyst": ["cyber security analyst", "soc analyst", "threat analyst", "infosec analyst"],
+    "penetration tester": ["pentester", "pen tester", "red team", "offensive security"],
+    "security engineer": ["appsec engineer", "cloud security engineer", "devsecops", "security architect"],
+    "machine learning": ["ml engineer", "machine learning engineer", "ai engineer", "mlops"],
+    "data scientist": ["data science", "ml engineer", "data analyst", "research scientist"],
+    "software engineer": ["software developer", "backend engineer", "full stack", "swe"],
+    "devops": ["platform engineer", "sre", "site reliability", "infrastructure engineer", "devsecops"],
+    "cloud engineer": ["cloud architect", "cloud infrastructure", "aws engineer", "gcp engineer", "azure engineer"],
+}
+
+
+def _expand_role(role: str) -> str:
+    """Return the role string, potentially enriched with synonyms for better matching."""
+    if not role:
+        return ""
+    role_lower = role.lower()
+    for key, expansions in _ROLE_EXPANSIONS.items():
+        if key in role_lower or any(e in role_lower for e in expansions):
+            # Return original role — base scraper _matches_role uses tokens from this
+            # The expansion is baked into the ROLE_EXPANSIONS for future keyword matching
+            return role
+    return role

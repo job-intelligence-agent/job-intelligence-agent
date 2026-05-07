@@ -21,13 +21,15 @@ _CAPTCHA_SIGNATURES = [
     "g-recaptcha",
     "cf-challenge",
     "cf_chl_opt",
-    "cloudflare",
     "just a moment",
     "checking your browser",
     "ddos-guard",
     "please verify you are a human",
     "enable javascript and cookies",
-    "ray id",                          # Cloudflare ray ID footer
+    # Cloudflare challenge-specific — NOT "cloudflare" alone (too broad,
+    # triggers on job boards that run on Cloudflare infrastructure)
+    "cf-browser-verification",
+    "challenge-platform",
 ]
 
 _HONEYPOT_PATTERNS = [

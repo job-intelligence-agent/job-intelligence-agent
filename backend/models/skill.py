@@ -21,6 +21,14 @@ class Skill(Base):
     displacement_model_name = Column(String(128), nullable=True)
     displacement_prompt_hash = Column(String(64), nullable=True)
     displacement_scored_at = Column(DateTime, nullable=True)
+    displacement_expires_at = Column(DateTime, nullable=True)
+    confidence = Column(Float, nullable=True)
+    ai_risk_trajectory = Column(String(32), nullable=True)
+    bridge_recommendation = Column(Text, nullable=True)
+    displacement_model = Column(String(64), nullable=True)
+    urgency_score = Column(Float, nullable=True)        # 1-10 composite urgency
+    cluster_id = Column(String(64), nullable=True)     # co-occurrence cluster label
+    ai_tasks_pct = Column(Float, nullable=True)        # % tasks AI can currently handle
 
 
 class SkillHistory(Base):

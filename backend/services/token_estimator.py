@@ -59,7 +59,7 @@ class EstimateResult:
     tokens_jd_extraction: int
     tokens_displacement: int
     tokens_gap_and_report: int
-    tokens_total: int
+    tokens_estimated: int
     cost_usd_estimated: float
     time_minutes_estimated: float
     within_cap: bool
@@ -107,8 +107,8 @@ def estimate(
     # Gap analysis + report
     tokens_gap_report = GAP_ANALYSIS_TOKENS + REPORT_ASSEMBLY_TOKENS
 
-    tokens_total = tokens_resume + tokens_jd + tokens_displacement + tokens_gap_report
-    cost_usd = round((tokens_total / 1_000) * cost_per_1k, 4)
+    tokens_estimated = tokens_resume + tokens_jd + tokens_displacement + tokens_gap_report
+    cost_usd = round((tokens_estimated / 1_000) * cost_per_1k, 4)
     time_minutes = round((tier * SECONDS_PER_JOB) / 60, 1)
 
     cap = settings.SCAN_SPEND_CAP_USD
@@ -120,7 +120,7 @@ def estimate(
         tokens_jd_extraction=tokens_jd,
         tokens_displacement=tokens_displacement,
         tokens_gap_and_report=tokens_gap_report,
-        tokens_total=tokens_total,
+        tokens_estimated=tokens_estimated,
         cost_usd_estimated=cost_usd,
         time_minutes_estimated=time_minutes,
         within_cap=within_cap,
@@ -137,7 +137,7 @@ def estimate(
     logger.info(
         "scan_estimated",
         tier=tier,
-        tokens_total=tokens_total,
+        tokens_total=tokens_estimated,
         cost_usd=cost_usd,
         time_minutes=time_minutes,
         within_cap=within_cap,
@@ -164,13 +164,13 @@ def log_actuals(
     cost_usd_actual: float,
 ) -> None:
     """Log estimated vs actual for calibration. Call after scan completes."""
-    variance_tokens = tokens_actual - estimated.tokens_total
-    variance_pct = round((variance_tokens / max(estimated.tokens_total, 1)) * 100, 1)
+    variance_tokens = tokens_actual - estimated.tokens_estimated
+    variance_pct = round((variance_tokens / max(estimated.tokens_estimated, 1)) * 100, 1)
 
     logger.info(
         "scan_actuals",
         scan_id=scan_id,
-        tokens_estimated=estimated.tokens_total,
+        tokens_estimated=estimated.tokens_estimated,
         tokens_actual=tokens_actual,
         variance_tokens=variance_tokens,
         variance_pct=variance_pct,

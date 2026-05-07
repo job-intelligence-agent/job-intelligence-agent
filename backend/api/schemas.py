@@ -13,6 +13,7 @@ class ResumeProfile(BaseModel):
     years_experience: Optional[int] = None
     education: Optional[str] = None
     companies: List[str] = []
+    certifications: List[str] = []
 
 
 class ResumeUploadResponse(BaseModel):
@@ -32,11 +33,16 @@ class ScanEstimateResponse(BaseModel):
     tokens_estimated: int
     cost_usd_estimated: float
     time_minutes_estimated: float
+    within_cap: bool
+    cap_usd: float
+    model: str
+    breakdown: dict
 
 
 class ScanStartRequest(BaseModel):
     tier: int = Field(..., ge=1, description="Number of jobs to scan (e.g. 20, 50, 100)")
     role_target: Optional[str] = None
+    role_target_source: Optional[str] = "current_background"  # current_background | user_specified | agent_suggested
     sources: List[str] = ["greenhouse", "lever", "indeed", "naukri", "workday"]
 
 
@@ -147,6 +153,64 @@ class GapAnalysisResponse(BaseModel):
     strengths: List[StrengthItem] = []
     gaps: List[GapItem] = []
     priority_learning_path: List[str] = []
+
+
+# ---------------------------------------------------------------------------
+# Displacement Intelligence Page
+# ---------------------------------------------------------------------------
+
+class SkillDisplacement(BaseModel):
+    canonical_name: str
+    frequency_pct: float
+    hard_req_pct: float
+    ai_risk_score: float
+    ai_risk_trajectory: str  # accelerating | stable | improving | plateauing | declining
+    quadrant: str            # future_proof | leverage | endangered | commoditized
+    irreplaceability_score: float
+    urgency_score: float     # 1-10
+    half_life_months: Optional[float] = None
+    bridge_recommendation: str = ""
+    co_occurrences: List[dict] = []
+    user_has_skill: bool = False
+    cluster_id: str = "cluster_0_other"
+    ai_tasks_pct: float = 50.0
+    confidence_low: float = 0.0
+    confidence_high: float = 100.0
+    history: List[dict] = []
+    displacement_scored_at: Optional[str] = None
+
+
+class ClusterUrgency(BaseModel):
+    cluster_id: str
+    cluster_name: str
+    skills: List[str] = []
+    urgency_now: float
+    urgency_6m: float
+    urgency_12m: float
+    urgency_24m: float
+
+
+class TimelineEvent(BaseModel):
+    event_type: str          # zone_change | threshold_crossed | score_change | drift_event | apply_window | projection
+    skill_name: Optional[str] = None
+    zone: Optional[str] = None
+    description: str
+    timestamp: str
+    is_projected: bool = False
+    urgency: float = 5.0
+
+
+class DisplacementPageData(BaseModel):
+    scan_id: int
+    role_target: str
+    total_skills: int
+    skills: List[SkillDisplacement] = []
+    clusters: List[ClusterUrgency] = []
+    timeline_events: List[TimelineEvent] = []
+    resume_drift_score: Optional[float] = None
+    scan_count: int = 1
+    career_resilience_score: Optional[float] = None
+    one_move_recommendation: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------

@@ -182,14 +182,81 @@ class BaseScraper(ABC):
     # Role filter — simple keyword match used by API scrapers
     # ------------------------------------------------------------------
 
+    # Role synonym groups — if any term from the query matches a group,
+    # titles containing OTHER terms from that group also match
+    _ROLE_SYNONYM_GROUPS: list[list[str]] = [
+        ["security", "cybersecurity", "cyber", "infosec", "appsec", "devsecops", "soc", "pentest", "red team", "blue team"],
+        ["engineer", "developer", "swe", "software"],
+        ["data scientist", "data science", "ml engineer", "machine learning", "ai engineer", "mlops"],
+        ["devops", "platform engineer", "sre", "site reliability", "infrastructure"],
+        ["cloud", "aws", "gcp", "azure", "cloud engineer", "cloud architect"],
+        ["analyst", "researcher", "threat analyst", "intelligence analyst"],
+    ]
+
+    # Non-technical title signals — jobs with these title tokens are excluded
+    # even if their description matches the role query (e.g. company describes
+    # their own security engineers in every sales/marketing JD)
+    _NON_TECHNICAL_TITLE_TOKENS: frozenset[str] = frozenset([
+        "account director", "account executive", "account manager",
+        "sales director", "sales manager", "sales engineer",  # sales engineer is ambiguous but usually non-IC
+        "marketing", "growth", "demand generation",
+        "recruiter", "talent acquisition", "hr ", "human resources",
+        "legal", "paralegal", "counsel",
+        "finance", "accounting", "controller",
+        "office manager", "executive assistant", "coordinator",
+        "public policy", "government affairs",
+        "customer success", "customer support", "technical support",
+        "learning experience", "instructional designer",
+        "fraud analyst", "fraud investigator",
+        "business development", "partner manager",
+        "solutions architect",  # pre-sales, not IC engineering
+        "fp&a", "financial planning", "financial analyst",
+        "qa intern", "intern",
+        "avp,", "avp ", "vp,", "vp ", "svp", "evp",  # executive / sales VP titles
+        "associate account", "account executive",
+        "director, product", "director of product",
+        "project manager",
+    ])
+
     @staticmethod
     def _matches_role(title: str, description: str, role: str) -> bool:
-        """True if title or description contains any word from the role query."""
+        """
+        True if the job is relevant to the role query.
+        Match logic:
+          1. Empty role → always matches
+          2. Any role token in job title → match
+          3. Role token belongs to a synonym group and title contains a synonym → match
+          4. 2+ role tokens in description → match (blocked if title is non-technical)
+        """
         if not role:
             return True
         role_tokens = [t.lower() for t in role.split() if len(t) > 2]
-        combined = (title + " " + description).lower()
-        return any(token in combined for token in role_tokens)
+        if not role_tokens:
+            return True
+        title_lower = title.lower()
+
+        def _word_match(needle: str, haystack: str) -> bool:
+            """True if needle appears as a whole word (or phrase) in haystack."""
+            return bool(re.search(r'(?<!\w)' + re.escape(needle) + r'(?!\w)', haystack))
+
+        # Direct title match — whole-word only to avoid "soc" matching "associate"
+        if any(_word_match(token, title_lower) for token in role_tokens):
+            return True
+
+        # Synonym group expansion — e.g. "cyber" query also matches "security" in title
+        for group in BaseScraper._ROLE_SYNONYM_GROUPS:
+            if any(token in group for token in role_tokens):
+                if any(_word_match(synonym, title_lower) for synonym in group):
+                    return True
+
+        # Description match — require 2+ distinct keywords
+        # Skip if title is clearly non-technical (sales, marketing, legal, etc.)
+        if any(nt in title_lower for nt in BaseScraper._NON_TECHNICAL_TITLE_TOKENS):
+            return False
+
+        desc_lower = description.lower()
+        matched_in_desc = sum(1 for token in role_tokens if token in desc_lower)
+        return matched_in_desc >= 2
 
     @property
     def jobs_fetched(self) -> int:

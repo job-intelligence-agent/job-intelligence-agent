@@ -1,3 +1,286 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+/* ── Design tokens ──────────────────────────────────────────────── */
+:root {
+  --bg:          #0a0a0f;
+  --card:        #12121a;
+  --border:      #1e1e2e;
+  --divider:     #2a2a3e;
+  --ink-1:       #ffffff;
+  --ink-2:       #9ca3af;
+  --ink-3:       #4b5563;
+  --ink-4:       #374151;
+  --zone-future: #22c55e;
+  --zone-leverage:#3b82f6;
+  --zone-fading: #f59e0b;
+  --zone-auto:   #6b7280;
+  --zone-emerging:#818cf8;
+  --topnav-h:    62px;
+  /* legacy compat */
+  --canvas:      #0a0a0f;
+  --surface-1:   #12121a;
+  --surface-2:   #1a1a26;
+  --surface-3:   #2a2a3e;
+  --border-hi:   rgba(255,255,255,0.14);
+  --ink-hi:      #f0f0ff;
+  --ap-blue:     #3b82f6;
+  --ap-green:    #22c55e;
+  --ap-orange:   #f59e0b;
+  --ap-red:      #ef4444;
+  --ap-purple:   #818cf8;
+}
+
+/* ── Base reset ─────────────────────────────────────────────────── */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  background: var(--bg);
+  color: var(--ink-1);
+  font-family: system-ui, -apple-system, 'Helvetica Neue', sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ── Scrollbar ──────────────────────────────────────────────────── */
+::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.10); border-radius: 99px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.18); }
+
+/* ── Top Nav ────────────────────────────────────────────────────── */
+.topnav {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  height: 62px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  padding: 0 32px;
+  gap: 0;
+}
+
+.topnav-logo {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 8px;
+  padding-right: 28px;
+  border-right: 1px solid var(--border);
+  text-decoration: none;
+  flex-shrink: 0;
+}
+
+.topnav-links {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1;
+  padding-left: 64px;
+}
+
+.nav-link {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink-3);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: color 0.12s, background 0.12s;
+  cursor: pointer;
+}
+.nav-link:hover { color: var(--ink-2); background: rgba(255,255,255,0.05); }
+.nav-link.active { color: var(--ink-1); background: rgba(255,255,255,0.08); }
+
+/* ── Page layout ────────────────────────────────────────────────── */
+.page-content {
+  padding: 40px 48px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+
+/* ── Card ───────────────────────────────────────────────────────── */
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.card-hover {
+  transition: border-color 0.15s, box-shadow 0.15s;
+  cursor: pointer;
+}
+.card-hover:hover {
+  border-color: var(--divider);
+  box-shadow: 0 4px 24px rgba(0,0,0,0.5);
+}
+
+/* ── Shimmer skeleton ───────────────────────────────────────────── */
+.shimmer {
+  background: linear-gradient(90deg,
+    rgba(255,255,255,0.04) 0%,
+    rgba(255,255,255,0.08) 50%,
+    rgba(255,255,255,0.04) 100%);
+  background-size: 200% 100%;
+  animation: shimmer 1.8s linear infinite;
+  border-radius: 8px;
+}
+@keyframes shimmer {
+  0%   { background-position: -200% 0; }
+  100% { background-position:  200% 0; }
+}
+
+/* ── Zone badges ────────────────────────────────────────────────── */
+.zone-badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 10px; border-radius: 20px;
+  font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+}
+.zone-future   { background: rgba(34,197,94,0.12);  color: #22c55e; border: 1px solid rgba(34,197,94,0.25); }
+.zone-leverage { background: rgba(59,130,246,0.12); color: #3b82f6; border: 1px solid rgba(59,130,246,0.25); }
+.zone-fading   { background: rgba(245,158,11,0.12); color: #f59e0b; border: 1px solid rgba(245,158,11,0.25); }
+.zone-auto     { background: rgba(107,114,128,0.12);color: #6b7280; border: 1px solid rgba(107,114,128,0.2); }
+.zone-emerging { background: rgba(129,140,248,0.12);color: #818cf8; border: 1px solid rgba(129,140,248,0.25); }
+
+/* ── Priority badges ────────────────────────────────────────────── */
+.pbadge-critical { background: rgba(239,68,68,0.12);  color: #ef4444; border: 1px solid rgba(239,68,68,0.25); }
+.pbadge-high     { background: rgba(245,158,11,0.12); color: #f59e0b; border: 1px solid rgba(245,158,11,0.25); }
+.pbadge-medium   { background: rgba(107,114,128,0.10);color: #6b7280; border: 1px solid rgba(107,114,128,0.2); }
+
+/* ── Status badges ──────────────────────────────────────────────── */
+.sbadge-completed { background: rgba(34,197,94,0.12);  color: #22c55e; border: 1px solid rgba(34,197,94,0.22); }
+.sbadge-running   { background: rgba(59,130,246,0.12); color: #3b82f6; border: 1px solid rgba(59,130,246,0.22); }
+.sbadge-failed    { background: rgba(239,68,68,0.12);  color: #ef4444; border: 1px solid rgba(239,68,68,0.22); }
+.sbadge-pending   { background: rgba(245,158,11,0.12); color: #f59e0b; border: 1px solid rgba(245,158,11,0.22); }
+.sbadge-cancelled { background: rgba(107,114,128,0.10);color: #6b7280; border: 1px solid rgba(107,114,128,0.2); }
+
+/* ── Trend badges ───────────────────────────────────────────────── */
+.tbadge-rising  { background: rgba(34,197,94,0.10);  color: #22c55e; border: 1px solid rgba(34,197,94,0.2); }
+.tbadge-falling { background: rgba(239,68,68,0.10);  color: #ef4444; border: 1px solid rgba(239,68,68,0.2); }
+.tbadge-stable  { background: rgba(107,114,128,0.10);color: #6b7280; border: 1px solid rgba(107,114,128,0.2); }
+.tbadge-spike   { background: rgba(239,68,68,0.15);  color: #ef4444; border: 1px solid rgba(239,68,68,0.3); }
+
+/* ── Segmented control ──────────────────────────────────────────── */
+.seg-control {
+  display: inline-flex; gap: 2px;
+  background: var(--card); border-radius: 8px; padding: 3px;
+  border: 1px solid var(--border);
+}
+.seg-btn {
+  padding: 5px 14px; border-radius: 6px; font-size: 12px; font-weight: 500;
+  color: var(--ink-3); cursor: pointer; transition: all 0.12s ease;
+  background: transparent; border: none;
+}
+.seg-btn.active {
+  background: var(--divider); color: var(--ink-1);
+  box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+}
+
+/* ── Input ──────────────────────────────────────────────────────── */
+.inp {
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 6px; padding: 7px 12px;
+  color: var(--ink-1); font-size: 13px; outline: none;
+  transition: border-color 0.12s;
+  font-family: inherit;
+}
+.inp::placeholder { color: var(--ink-3); }
+.inp:focus { border-color: var(--zone-leverage); }
+
+/* ── Buttons ────────────────────────────────────────────────────── */
+.btn-primary {
+  background: var(--zone-leverage); color: #fff; border: none;
+  padding: 8px 18px; border-radius: 6px; font-size: 13px; font-weight: 600;
+  cursor: pointer; transition: filter 0.12s; display: inline-flex; align-items: center; gap: 6px;
+}
+.btn-primary:hover { filter: brightness(1.1); }
+.btn-primary:disabled { opacity: 0.4; cursor: not-allowed; }
+
+.btn-secondary {
+  background: transparent; color: var(--ink-2); border: 1px solid var(--border);
+  padding: 8px 18px; border-radius: 6px; font-size: 13px; font-weight: 500;
+  cursor: pointer; transition: border-color 0.12s, color 0.12s;
+  display: inline-flex; align-items: center; gap: 6px;
+}
+.btn-secondary:hover { border-color: var(--zone-leverage); color: var(--zone-leverage); }
+
+.btn-ghost {
+  background: transparent; color: var(--ink-3); border: none;
+  padding: 6px 12px; border-radius: 6px; font-size: 12px; font-weight: 500;
+  cursor: pointer; transition: color 0.12s;
+}
+.btn-ghost:hover { color: var(--ink-2); }
+
+/* ── Tag / pill ─────────────────────────────────────────────────── */
+.tag {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 9px; border-radius: 20px; font-size: 11px; font-weight: 500;
+}
+
+/* ── Progress bar ───────────────────────────────────────────────── */
+.progress-track { background: var(--divider); border-radius: 99px; overflow: hidden; }
+.progress-fill {
+  height: 100%; border-radius: 99px;
+  background: var(--zone-leverage);
+  transition: width 0.6s cubic-bezier(0.4,0,0.2,1);
+}
+
+/* ── Step dots ──────────────────────────────────────────────────── */
+.step-dot {
+  width: 28px; height: 28px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px; font-weight: 700; flex-shrink: 0;
+}
+.step-dot.done   { background: var(--zone-future); color: #000; }
+.step-dot.active { background: var(--zone-leverage); color: #fff; }
+.step-dot.idle   { background: var(--divider); color: var(--ink-3); }
+
+/* ── Notification dot ───────────────────────────────────────────── */
+.notif-dot {
+  width: 6px; height: 6px; border-radius: 50%;
+  background: #ef4444;
+  position: absolute; top: 6px; right: 6px;
+}
+
+/* ── Tooltip ────────────────────────────────────────────────────── */
+.tooltip {
+  position: absolute; z-index: 100;
+  background: var(--card);
+  border: 1px solid var(--divider);
+  border-radius: 8px; padding: 8px 12px;
+  font-size: 12px; color: var(--ink-1);
+  box-shadow: 0 8px 24px rgba(0,0,0,0.6);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+/* ── Burning fuse animation ─────────────────────────────────────── */
+@keyframes flicker1 { 0%,100%{d:path("M0-8 C2-12 4-10 2-6 C4-2 2,0 0,0 C-2,0 -4-2 -2-6 C-4-10 -2-12 0-8z")} 50%{d:path("M0-8 C3-13 5-9 2-5 C4-1 2,0 0,0 C-2,0 -4-1 -2-5 C-5-9 -3-13 0-8z")} }
+@keyframes flicker2 { 0%,100%{transform:scaleY(1)} 33%{transform:scaleY(1.1)} 66%{transform:scaleY(0.92)} }
+@keyframes detonator-pulse { 0%,100%{box-shadow:0 0 0 0 currentColor} 50%{box-shadow:0 0 0 6px transparent} }
+
+/* ── Fading zone bubble pulse ────────────────────────────────────── */
+@keyframes bubble-pulse { 0%{r:0;opacity:0.5} 100%{r:40px;opacity:0} }
+
+/* ── Sonar sweep ────────────────────────────────────────────────── */
+@keyframes sonar-sweep { from{transform:rotate(0deg)} to{transform:rotate(360deg)} }
+@keyframes sonar-pulse { 0%{r:10;opacity:0.6} 100%{r:200;opacity:0} }
+
+/* ── Text gradient ──────────────────────────────────────────────── */
+.text-gradient {
+  background: linear-gradient(135deg, #fff 0%, #9ca3af 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.text-green { color: var(--zone-future); }
+.text-purple { color: var(--zone-emerging); }

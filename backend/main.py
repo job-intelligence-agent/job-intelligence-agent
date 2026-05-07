@@ -1,12 +1,17 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from config import settings
 from database import engine
 from services.logger import get_logger
-from api.routes import resume, scan, results, history
+from api.routes import resume, scan, results, history, admin
 from api.middleware.rate_limiter import RateLimiterMiddleware
+
+FRONTEND_DIST = Path(__file__).parent.parent / "frontend" / "dist"
 
 # Import all models so Alembic/metadata can see them
 import models  # noqa: F401
@@ -41,8 +46,18 @@ app.include_router(resume.router, prefix="/api/resume", tags=["resume"])
 app.include_router(scan.router, prefix="/api/scan", tags=["scan"])
 app.include_router(results.router, prefix="/api/results", tags=["results"])
 app.include_router(history.router, prefix="/api/history", tags=["history"])
+app.include_router(admin.router, prefix="/api/admin", tags=["admin"])
 
 
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+# Serve React frontend — must be last so API routes take priority
+if FRONTEND_DIST.exists():
+    app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str):
+        return FileResponse(FRONTEND_DIST / "index.html")

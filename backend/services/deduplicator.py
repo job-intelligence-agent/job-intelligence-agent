@@ -109,22 +109,39 @@ async def deduplicate_batch(
             )
             continue
 
-        if ih in seen_identity and seen_identity[ih].get("source") != source:
+        if ih in seen_identity:
             existing = seen_identity[ih]
-            winner = _pick_fresher(existing, job)
-            if winner is not job:
-                dup_count += 1
-                logger.debug(
-                    "duplicate_cross_source_batch",
-                    company=job["company"],
-                    title=job["title"],
-                    source=source,
-                    kept_source=existing.get("source"),
-                )
-                continue
-            # This job is fresher — evict the earlier entry
-            unique = [u for u in unique if identity_hash(u["company"], u["title"]) != ih]
-            seen_identity[ih] = job
+            existing_source = existing.get("source")
+            if existing_source == source:
+                # Same source, same title+company — keep only one (the fresher)
+                winner = _pick_fresher(existing, job)
+                if winner is not job:
+                    dup_count += 1
+                    logger.debug(
+                        "duplicate_same_source_batch",
+                        company=job["company"],
+                        title=job["title"],
+                        source=source,
+                    )
+                    continue
+                # Current job is fresher — evict earlier entry
+                unique = [u for u in unique if identity_hash(u["company"], u["title"]) != ih]
+                seen_identity[ih] = job
+            elif existing_source != source:
+                winner = _pick_fresher(existing, job)
+                if winner is not job:
+                    dup_count += 1
+                    logger.debug(
+                        "duplicate_cross_source_batch",
+                        company=job["company"],
+                        title=job["title"],
+                        source=source,
+                        kept_source=existing_source,
+                    )
+                    continue
+                # This job is fresher — evict the earlier entry
+                unique = [u for u in unique if identity_hash(u["company"], u["title"]) != ih]
+                seen_identity[ih] = job
 
         seen_exact[eh] = job
         seen_identity.setdefault(ih, job)

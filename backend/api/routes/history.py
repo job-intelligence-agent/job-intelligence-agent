@@ -2,6 +2,7 @@ import json
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc
 
@@ -11,6 +12,17 @@ from models.skill import Skill, SkillHistory
 from api.schemas import ScanSummary, VelocitySignal, DriftRecord
 
 router = APIRouter()
+
+
+class VelocityAlert(BaseModel):
+    canonical_name: str
+    trend: str  # rising | fading | spike | stable
+    current_pct: float
+    prior_pct: float
+    delta: float
+    alert_level: str  # info | warning | critical
+    message: str
+    apply_window: Optional[bool] = False
 
 
 @router.get("/scans", response_model=List[ScanSummary])
@@ -94,6 +106,77 @@ async def get_velocity(
     # Sort by absolute delta descending
     signals.sort(key=lambda x: abs(x.delta), reverse=True)
     return signals[:limit]
+
+
+@router.get("/alerts", response_model=List[VelocityAlert])
+async def get_alerts(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Velocity alerts: classify skills as rising/fading/spike/stable with alert levels.
+    Apply-window flag set when: rising + frequency 15-45% (opportunity window).
+    """
+    scan_result = await db.execute(
+        select(Scan)
+        .where(Scan.status == "completed")
+        .order_by(desc(Scan.triggered_at))
+        .limit(2)
+    )
+    completed_scans = scan_result.scalars().all()
+    if len(completed_scans) < 2:
+        return []
+
+    current_scan, prior_scan = completed_scans[0], completed_scans[1]
+
+    current_result = await db.execute(select(Skill).where(Skill.scan_id == current_scan.id))
+    current_skills = {s.canonical_name: s for s in current_result.scalars().all()}
+
+    prior_result = await db.execute(select(Skill).where(Skill.scan_id == prior_scan.id))
+    prior_skills = {s.canonical_name: s for s in prior_result.scalars().all()}
+
+    alerts: list[VelocityAlert] = []
+    for cn, curr in current_skills.items():
+        if cn not in prior_skills:
+            continue
+        prior = prior_skills[cn]
+        curr_pct = curr.frequency_pct or 0.0
+        prior_pct = prior.frequency_pct or 0.0
+        delta = round(curr_pct - prior_pct, 1)
+
+        if delta >= 10:
+            trend, alert_level = "spike", "critical"
+            msg = f"{cn} spiked +{delta:.1f}% — urgent market signal"
+        elif delta >= 3:
+            trend, alert_level = "rising", "warning"
+            msg = f"{cn} rising +{delta:.1f}% — growing demand"
+        elif delta <= -5:
+            trend, alert_level = "fading", "warning"
+            msg = f"{cn} fading {delta:.1f}% — declining relevance"
+        elif delta <= -10:
+            trend, alert_level = "fading", "critical"
+            msg = f"{cn} sharply declining {delta:.1f}%"
+        else:
+            trend, alert_level = "stable", "info"
+            msg = f"{cn} stable ({delta:+.1f}%)"
+
+        apply_window = (
+            trend in ("rising", "spike")
+            and 15.0 <= curr_pct <= 45.0
+        )
+
+        alerts.append(VelocityAlert(
+            canonical_name=cn,
+            trend=trend,
+            current_pct=curr_pct,
+            prior_pct=prior_pct,
+            delta=delta,
+            alert_level=alert_level,
+            message=msg,
+            apply_window=apply_window,
+        ))
+
+    alerts.sort(key=lambda a: abs(a.delta), reverse=True)
+    return alerts
 
 
 @router.get("/drift", response_model=List[DriftRecord])

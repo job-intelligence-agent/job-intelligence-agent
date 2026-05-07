@@ -20,30 +20,10 @@ RECENCY_HOURS = 72
 # ---------------------------------------------------------------------------
 
 COMPANY_SLUGS: dict[str, str] = {
-    # Security
-    "CrowdStrike": "crowdstrike",
-    "Cloudflare": "cloudflare",
-    "Okta": "okta",
-    "Zscaler": "zscaler",
-    "Wiz": "wiz",
-    "Arctic Wolf": "arcticwolf",
-    "Huntress": "huntresslabs",
-    "Recorded Future": "recordedfuture",
-    # Tech
+    # Verified 200 against Lever API
     "Netflix": "netflix",
-    "Uber": "uber",
-    "Stripe": "stripe",
-    "Figma": "figma",
-    "Notion": "notion",
-    "Shopify": "shopify",
-    "HashiCorp": "hashicorp",
-    "Datadog": "datadog",
-    "Elastic": "elastic",
-    "Anduril": "anduril",
-    "Scale AI": "scaleai",
-    # Finance
-    "Robinhood": "robinhood",
     "Plaid": "plaid",
+    "Atlassian": "atlassian",
 }
 
 

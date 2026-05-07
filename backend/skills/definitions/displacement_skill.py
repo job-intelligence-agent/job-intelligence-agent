@@ -1,7 +1,8 @@
 from skills.base_skill import BaseSkill, PreflightResult, ValidationResult
 from skills.validators import schema_validator, confidence_validator
 
-QUADRANTS = {"commoditized", "endangered", "leverage", "future_proof"}
+QUADRANTS = {"automated", "fading", "leverage", "future_proof",
+             "commoditized", "endangered"}  # legacy values kept for cache compat
 CACHE_TTL_DAYS = 30
 
 
@@ -153,7 +154,7 @@ class DisplacementSkill(BaseSkill):
         if "quadrant" in output and output["quadrant"] not in QUADRANTS:
             errors.append(f"Invalid quadrant: '{output['quadrant']}'")
 
-        if "trajectory" in output and output["trajectory"] not in {"stable", "accelerating", "plateauing"}:
+        if "trajectory" in output and output["trajectory"] not in {"stable", "accelerating", "plateauing", "declining"}:
             errors.append(f"Invalid trajectory: '{output['trajectory']}'")
 
         for score_field in ("irreplaceability_score", "ai_risk_score", "ai_tasks_pct"):
