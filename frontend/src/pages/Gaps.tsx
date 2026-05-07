@@ -262,6 +262,7 @@ export default function Gaps() {
   }
 
   const alignmentPct = analysis?.resume_alignment_pct ?? 0;
+  const hasData = analysis && (analysis.gaps.length > 0 || analysis.strengths.length > 0 || alignmentPct > 0);
 
   return (
     <div style={{ maxWidth: 980, margin: "0 auto", width: "100%" }}>
@@ -272,7 +273,7 @@ export default function Gaps() {
         <p style={{ fontSize: 15, color: "var(--ink-3)" }}>Your skills vs what the market demands right now</p>
       </div>
 
-      {analysis ? (
+      {hasData ? (
         <AlignmentHero pct={alignmentPct} />
       ) : (
         <EmptyState
@@ -282,7 +283,7 @@ export default function Gaps() {
         />
       )}
 
-      {analysis && (
+      {hasData && (
         <>
           <SegControl<Tab>
             tabs={tabs.map(t => ({ id: t.id, label: t.label, count: t.count }))}

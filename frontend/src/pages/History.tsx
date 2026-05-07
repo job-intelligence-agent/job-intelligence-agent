@@ -43,14 +43,35 @@ interface VelocityAlert {
 type Tab = "scans" | "velocity" | "alerts" | "drift";
 
 function ScanCard({ scan, index }: { scan: ScanSummary; index: number }) {
+  const [liveJobs, setLiveJobs] = useState(scan.total_jobs_processed)
+  const [liveStatus, setLiveStatus] = useState(scan.status)
+  const [liveStage, setLiveStage] = useState<string | undefined>()
+
+  const isLive = ["in_progress", "started", "running"].includes(liveStatus)
+
+  useEffect(() => {
+    if (!isLive) return
+    const iv = setInterval(async () => {
+      try {
+        const r = await client.get(`/scan/${scan.id}/status`)
+        setLiveJobs(r.data.total_jobs_processed || 0)
+        setLiveStatus(r.data.status)
+        setLiveStage(r.data.source_progress?.current_stage)
+      } catch {}
+    }, 2000)
+    return () => clearInterval(iv)
+  }, [scan.id, isLive])
+
   const statusColors: Record<string, string> = {
     completed: "var(--ap-green)",
     running: "var(--ap-blue)",
+    in_progress: "var(--ap-blue)",
+    started: "var(--ap-blue)",
     failed: "var(--ap-red)",
     cancelled: "var(--ink-4)",
     pending: "var(--ap-orange)",
   };
-  const sc = statusColors[scan.status] || statusColors.pending;
+  const sc = statusColors[liveStatus] || statusColors.pending;
 
   return (
     <motion.div
@@ -82,8 +103,9 @@ function ScanCard({ scan, index }: { scan: ScanSummary; index: number }) {
               </span>
             </div>
             <p style={{ fontSize: 13, color: "var(--ink-3)" }}>
-              {scan.total_jobs_processed} jobs processed
+              {liveJobs} jobs processed
               {scan.role_target ? ` · ${scan.role_target}` : ""}
+              {isLive && liveStage && <span style={{ color: sc, marginLeft: 8 }}>· {liveStage.replace(/_/g, " ")}</span>}
             </p>
           </div>
         </div>
@@ -101,7 +123,26 @@ function ScanCard({ scan, index }: { scan: ScanSummary; index: number }) {
         </div>
       </div>
 
-      {scan.status === "completed" && (
+      {isLive && (
+        <div style={{ marginTop: 16, paddingTop: 16, borderTop: "1px solid var(--border)" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--ink-4)", marginBottom: 6 }}>
+            <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <div className="live-dot" />
+              Live · scanning
+            </span>
+            <span style={{ fontFamily: "JetBrains Mono", color: sc }}>{liveJobs} jobs</span>
+          </div>
+          <div style={{ height: 4, borderRadius: 99, background: "var(--surface-3)", overflow: "hidden" }}>
+            <motion.div
+              animate={{ width: ["20%", "80%", "20%"] }}
+              transition={{ repeat: Infinity, duration: 2, ease: "easeInOut" }}
+              style={{ height: "100%", borderRadius: 99, background: sc, boxShadow: `0 0 8px ${sc}80` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {liveStatus === "completed" && (
         <div style={{ display: "flex", gap: 10, marginTop: 20, paddingTop: 20, borderTop: "1px solid var(--border)" }}>
           {[
             { label: "Results", href: `/results?scan=${scan.id}` },

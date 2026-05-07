@@ -186,11 +186,18 @@ class BaseScraper(ABC):
     # titles containing OTHER terms from that group also match
     _ROLE_SYNONYM_GROUPS: list[list[str]] = [
         ["security", "cybersecurity", "cyber", "infosec", "appsec", "devsecops", "soc", "pentest", "red team", "blue team"],
+        # Penetration testing / offensive security cluster
+        ["penetration", "pentester", "pentest", "pen test", "red team", "offensive security",
+         "ethical hacker", "vulnerability researcher", "exploit", "bug bounty"],
         ["engineer", "developer", "swe", "software"],
         ["data scientist", "data science", "ml engineer", "machine learning", "ai engineer", "mlops"],
         ["devops", "platform engineer", "sre", "site reliability", "infrastructure"],
         ["cloud", "aws", "gcp", "azure", "cloud engineer", "cloud architect"],
         ["analyst", "researcher", "threat analyst", "intelligence analyst"],
+        # Additional security specialisms
+        ["threat hunting", "threat hunter", "detection engineer", "siem", "xdr", "edr", "soc analyst"],
+        ["malware", "reverse engineering", "forensics", "incident response", "dfir"],
+        ["governance", "compliance", "risk", "grc", "audit", "policy"],
     ]
 
     # Non-technical title signals — jobs with these title tokens are excluded

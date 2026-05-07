@@ -130,104 +130,179 @@ function SkillTicker({ signals }: { signals: VelocitySignal[] }) {
   )
 }
 
+// ─── Skill Constellation ──────────────────────────────────────────────────────
+
+function ConstellationPanel({ signals }: { signals: VelocitySignal[] }) {
+  const top = [...signals].sort((a, b) => b.current_pct - a.current_pct).slice(0, 10)
+  const W = 320, H = 260
+  const CX = W / 2, CY = H / 2
+
+  // Spiral layout: place skills in expanding rings around center
+  const placed = top.map((s, i) => {
+    if (i === 0) return { s, x: CX, y: CY }
+    const ring = Math.ceil(i / 6)
+    const pos = (i - 1) % 6
+    const angle = (pos / 6) * Math.PI * 2 - Math.PI / 2
+    const dist = ring * 68
+    return { s, x: CX + dist * Math.cos(angle), y: CY + dist * Math.sin(angle) }
+  })
+
+  const maxPct = Math.max(...top.map(s => s.current_pct), 1)
+
+  return (
+    <div style={{ background: "var(--card)", border: "1px solid var(--border)", borderRadius: 12, padding: 20 }}>
+      <div style={{ fontSize: 13, fontWeight: 600, color: "#fff", marginBottom: 4 }}>Skill Constellation</div>
+      <div style={{ fontSize: 11, color: "var(--ink-3)", marginBottom: 12 }}>Market-wide demand map</div>
+      {top.length === 0 ? (
+        <div style={{ height: H, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--ink-4)", fontSize: 13 }}>No data</div>
+      ) : (
+        <svg width="100%" height={H} viewBox={`0 0 ${W} ${H}`} style={{ overflow: "hidden" }}>
+          {/* Connection lines between rising skills */}
+          {placed.filter(p => p.s.delta > 0).map((p, i) =>
+            placed.filter(q => q.s.delta > 0 && q !== p).slice(0, 2).map((q, j) => (
+              <line key={`${i}-${j}`} x1={p.x} y1={p.y} x2={q.x} y2={q.y}
+                stroke="#22c55e" strokeWidth={0.5} opacity={0.12} />
+            ))
+          )}
+          {/* Skill bubbles */}
+          {placed.map(({ s, x, y }) => {
+            const r = 10 + (s.current_pct / maxPct) * 22
+            const color = zoneColor(s.quadrant || (s.delta > 2 ? "future_proof" : s.delta < -2 ? "endangered" : "leverage"))
+            const label = s.canonical_name.split(" ").map((w: string) => w.slice(0, 4)).join(" ").slice(0, 9)
+            return (
+              <g key={s.canonical_name}>
+                <circle cx={x} cy={y} r={r} fill={color} opacity={0.18} />
+                <circle cx={x} cy={y} r={r} fill="none" stroke={color} strokeWidth={1.5} opacity={0.7} />
+                {r >= 14 && (
+                  <text x={x} y={y} textAnchor="middle" dominantBaseline="middle"
+                    fill="#fff" fontSize={r >= 20 ? 9 : 8} fontWeight={600}>
+                    {label}
+                  </text>
+                )}
+                {r >= 20 && (
+                  <text x={x} y={y + 11} textAnchor="middle" dominantBaseline="middle"
+                    fill={color} fontSize={7.5} opacity={0.9}>
+                    {s.current_pct.toFixed(0)}%
+                  </text>
+                )}
+              </g>
+            )
+          })}
+        </svg>
+      )}
+    </div>
+  )
+}
+
 // ─── Sankey flow panel ────────────────────────────────────────────────────────
 
-const DOMAINS = [
-  { name: "AppSec",       zone: "leverage", weight: 28 },
-  { name: "Cloud Infra",  zone: "fading",   weight: 22 },
-  { name: "Network Sec",  zone: "automated",weight: 18 },
-  { name: "Compliance",   zone: "leverage", weight: 15 },
-  { name: "Manual Ops",   zone: "automated",weight: 12 },
-]
-
-const DEST_ZONES = ["future_proof", "leverage", "fading", "automated"]
-
-function SankeyPanel() {
+function SankeyPanel({ signals }: { signals: VelocitySignal[] }) {
   const svgRef = useRef<SVGSVGElement>(null)
 
   useEffect(() => {
-    if (!svgRef.current) return
+    if (!svgRef.current || signals.length === 0) return
     const svg = d3.select(svgRef.current)
     svg.selectAll("*").remove()
 
-    const W = 380, H = 280, LPAD = 80, RPAD = 80, GAP = 8
-    const totalW = DOMAINS.reduce((s, d) => s + d.weight, 0)
-    const nodeH = (d: { weight: number }) => (d.weight / totalW) * (H - GAP * (DOMAINS.length - 1))
+    const W = 380, H = 280, LPAD = 90, RPAD = 90, GAP = 6
+    const innerW = W - LPAD - RPAD
+
+    // Group real signals by quadrant zone
+    const zoneGroups: Record<string, VelocitySignal[]> = {}
+    signals.forEach(s => {
+      const z = s.quadrant || "leverage"
+      if (!zoneGroups[z]) zoneGroups[z] = []
+      zoneGroups[z].push(s)
+    })
+
+    const leftNodes = Object.entries(zoneGroups).map(([zone, skills]) => ({
+      name: skills[0].canonical_name.split(" ").slice(0, 2).join(" "),
+      zone,
+      weight: skills.reduce((acc, s) => acc + s.current_pct, 0),
+    })).filter(n => n.weight > 0)
+
+    if (leftNodes.length === 0) return
+    const totalW = leftNodes.reduce((s, d) => s + d.weight, 0)
 
     let ly = 0
-    const leftNodes = DOMAINS.map(d => {
-      const h = nodeH(d)
-      const node = { ...d, x: 0, y: ly, h }
+    const leftPlaced = leftNodes.map(d => {
+      const h = Math.max(16, (d.weight / totalW) * (H - GAP * leftNodes.length))
+      const node = { ...d, y: ly, h }
       ly += h + GAP
       return node
     })
 
+    // Right side: one node per active zone
     const destWeights: Record<string, number> = {}
-    leftNodes.forEach(n => {
-      const zc = ZONE_COLOR[n.zone]
-      const dest = n.zone === "leverage" ? "future_proof" : n.zone === "fading" ? "fading" : "automated"
-      destWeights[dest] = (destWeights[dest] || 0) + n.weight
-    })
+    leftPlaced.forEach(n => { destWeights[n.zone] = (destWeights[n.zone] || 0) + n.weight })
+    const ZONE_ORDER = ["future_proof", "leverage", "endangered", "fading", "commoditized", "automated"]
+    const activeZones = ZONE_ORDER.filter(z => (destWeights[z] || 0) > 0)
 
     let ry = 0
-    const rightNodes = DEST_ZONES.map(z => {
+    const rightNodes = activeZones.map(z => {
       const w = destWeights[z] || 0
-      const h = (w / totalW) * (H - GAP * (DEST_ZONES.length - 1))
-      const node = { zone: z, w, x: W - RPAD, y: ry, h }
-      ry += (h || 20) + GAP
+      const h = Math.max(16, (w / totalW) * (H - GAP * activeZones.length))
+      const node = { zone: z, w, y: ry, h }
+      ry += h + GAP
       return node
     })
 
-    const g = svg.append("g")
+    const g = svg.append("g").attr("transform", `translate(${LPAD},0)`)
 
     // Left nodes
-    leftNodes.forEach(n => {
-      const color = ZONE_COLOR[n.zone]
-      g.append("rect").attr("x", 0).attr("y", n.y).attr("width", LPAD - 4).attr("height", n.h)
-        .attr("fill", color).attr("opacity", 0.7).attr("rx", 3)
-      g.append("text").attr("x", -4).attr("y", n.y + n.h / 2).attr("text-anchor", "end")
+    leftPlaced.forEach(n => {
+      const color = ZONE_COLOR[n.zone] || "#6b7280"
+      g.append("rect").attr("x", 0).attr("y", n.y).attr("width", 8).attr("height", n.h)
+        .attr("fill", color).attr("opacity", 0.85).attr("rx", 2)
+      g.append("text").attr("x", -6).attr("y", n.y + n.h / 2).attr("text-anchor", "end")
         .attr("dominant-baseline", "middle").attr("fill", "#9ca3af").attr("font-size", 10)
-        .text(n.name)
+        .text(n.name.length > 11 ? n.name.slice(0, 11) + "…" : n.name)
     })
 
-    // Flow bands (simplified)
-    leftNodes.forEach(n => {
-      const dest = n.zone === "leverage" ? "future_proof" : n.zone === "fading" ? "fading" : "automated"
-      const rn = rightNodes.find(r => r.zone === dest)
+    // Flow bands
+    leftPlaced.forEach(n => {
+      const rn = rightNodes.find(r => r.zone === n.zone)
       if (!rn) return
-      const x1 = LPAD - 4, y1 = n.y + n.h / 2
-      const x2 = W - RPAD, y2 = rn.y + rn.h / 2
+      const color = ZONE_COLOR[n.zone] || "#6b7280"
+      const x1 = 8, y1 = n.y + n.h / 2
+      const x2 = innerW, y2 = rn.y + rn.h / 2
       const mx = (x1 + x2) / 2
+      const bw = Math.max(2, (n.weight / totalW) * 60)
       g.append("path")
         .attr("d", `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`)
-        .attr("fill", "none").attr("stroke", ZONE_COLOR[n.zone])
-        .attr("stroke-width", Math.max(1, n.h * 0.5)).attr("opacity", 0.25)
+        .attr("fill", "none").attr("stroke", color)
+        .attr("stroke-width", bw).attr("opacity", 0.2)
     })
 
     // Right nodes
     rightNodes.forEach(n => {
-      if (!n.h || n.h < 1) return
-      const color = ZONE_COLOR[n.zone]
-      g.append("rect").attr("x", W - RPAD).attr("y", n.y).attr("width", RPAD - 4).attr("height", Math.max(1, n.h))
-        .attr("fill", color).attr("opacity", 0.7).attr("rx", 3)
-      g.append("text").attr("x", W - RPAD + (RPAD - 4) / 2).attr("y", n.y + Math.max(1, n.h) / 2)
-        .attr("text-anchor", "middle").attr("dominant-baseline", "middle")
-        .attr("fill", "#fff").attr("font-size", 9).attr("font-weight", 600)
-        .text(ZONE_LABEL[n.zone])
-      if (n.w > 0) {
-        g.append("text").attr("x", W + 4).attr("y", n.y + Math.max(1, n.h) / 2)
-          .attr("dominant-baseline", "middle").attr("fill", "#6b7280").attr("font-size", 9)
-          .text(`${n.w}%`)
-      }
+      const color = ZONE_COLOR[n.zone] || "#6b7280"
+      g.append("rect").attr("x", innerW).attr("y", n.y).attr("width", 8).attr("height", n.h)
+        .attr("fill", color).attr("opacity", 0.85).attr("rx", 2)
+      g.append("text").attr("x", innerW + 14).attr("y", n.y + n.h / 2 - 5)
+        .attr("dominant-baseline", "middle").attr("fill", "#fff").attr("font-size", 9).attr("font-weight", 600)
+        .text(ZONE_LABEL[n.zone] || n.zone)
+      const pct = Math.round((n.w / totalW) * 100)
+      g.append("text").attr("x", innerW + 14).attr("y", n.y + n.h / 2 + 7)
+        .attr("dominant-baseline", "middle").attr("fill", "#6b7280").attr("font-size", 9)
+        .text(`${pct}%`)
     })
 
-  }, [])
+  }, [signals])
+
+  if (signals.length === 0) return (
+    <div style={{ background: "var(--card)", border: "1px solid var(--border)", borderRadius: 12, padding: 20 }}>
+      <div style={{ fontSize: 13, fontWeight: 600, color: "#fff", marginBottom: 4 }}>Skill Domain Flow</div>
+      <div style={{ fontSize: 11, color: "var(--ink-3)", marginBottom: 14 }}>How skill domains map to market zones</div>
+      <div style={{ height: 280, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--ink-4)", fontSize: 13 }}>No data</div>
+    </div>
+  )
 
   return (
     <div style={{ background: "var(--card)", border: "1px solid var(--border)", borderRadius: 12, padding: 20 }}>
       <div style={{ fontSize: 13, fontWeight: 600, color: "#fff", marginBottom: 4 }}>Skill Domain Flow</div>
       <div style={{ fontSize: 11, color: "var(--ink-3)", marginBottom: 14 }}>How skill domains map to market zones</div>
-      <svg ref={svgRef} width="100%" height={280} viewBox="0 0 440 280" style={{ overflow: "visible" }} />
+      <svg ref={svgRef} width="100%" height={280} viewBox="0 0 380 280" style={{ overflow: "visible" }} />
     </div>
   )
 }
@@ -235,44 +310,65 @@ function SankeyPanel() {
 // ─── Sonar view ───────────────────────────────────────────────────────────────
 
 function SonarView({ signals }: { signals: VelocitySignal[] }) {
-  const top = [...signals].sort((a, b) => b.current_pct - a.current_pct).slice(0, 6)
-  const W = 380, CX = W / 2, CY = 200
-  const minR = 40, maxR = 160
+  const top = [...signals].sort((a, b) => b.current_pct - a.current_pct).slice(0, 5)
+  const W = 400, H = 300
+  const CX = W / 2, CY = H / 2
+  const step = top.length > 1 ? (CY - 30) / top.length : CY - 30
+
+  if (top.length === 0) return (
+    <div style={{ height: H, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--ink-4)", fontSize: 13 }}>
+      No signal data
+    </div>
+  )
 
   return (
-    <svg width="100%" height={260} viewBox={`0 0 ${W} 260`}>
-      {/* Rings per domain */}
+    <svg width="100%" height={H} viewBox={`0 0 ${W} ${H}`} style={{ overflow: "hidden" }}>
+      {/* Background grid rings */}
+      {[1, 2, 3, 4].map(n => (
+        <circle key={n} cx={CX} cy={CY} r={n * step * 0.9} fill="none"
+          stroke="rgba(255,255,255,0.05)" strokeWidth={1} />
+      ))}
+
+      {/* Signal rings */}
       {top.map((s, i) => {
-        const r = minR + (i / (top.length - 1)) * (maxR - minR)
+        const r = (i + 1) * step * 0.85
         const color = zoneColor(s.quadrant || "leverage")
-        const pulseDur = s.delta > 3 ? "1.2s" : s.delta > 0 ? "2s" : "3.5s"
+        const pulseDur = s.delta > 3 ? "1.4s" : s.delta > 0 ? "2.2s" : "3.5s"
+        // Label angle: spread around the top half
+        const angle = -90 + (i * 50) - ((top.length - 1) * 25)
+        const rad = (angle * Math.PI) / 180
+        const lx = CX + (r + 12) * Math.cos(rad)
+        const ly = CY + (r + 12) * Math.sin(rad)
         return (
           <g key={s.canonical_name}>
-            <circle cx={CX} cy={CY} r={r} fill="none" stroke={color} strokeWidth={2} opacity={0.4} />
-            {/* Pulse */}
+            <circle cx={CX} cy={CY} r={r} fill="none" stroke={color} strokeWidth={1.5} opacity={0.35} />
             <circle cx={CX} cy={CY} r={r} fill="none" stroke={color} strokeWidth={1} opacity={0}>
-              <animate attributeName="r" values={`${r};${r + 30};${r}`} dur={pulseDur} repeatCount="indefinite" />
-              <animate attributeName="opacity" values="0.5;0;0.5" dur={pulseDur} repeatCount="indefinite" />
+              <animate attributeName="r" values={`${r};${r + 18};${r}`} dur={pulseDur} repeatCount="indefinite" />
+              <animate attributeName="opacity" values="0.6;0;0.6" dur={pulseDur} repeatCount="indefinite" />
             </circle>
-            {/* Label at 3 o'clock */}
-            <text x={CX + r + 6} y={CY + 4} fill={color} fontSize={9} fontWeight={600}>
-              {s.canonical_name.slice(0, 10)} · {s.current_pct.toFixed(1)}%
-              {s.delta > 0 ? " ↑" : s.delta < 0 ? " ↓" : ""}
+            {/* Dot on ring at label angle */}
+            <circle cx={CX + r * Math.cos(rad)} cy={CY + r * Math.sin(rad)} r={3} fill={color} />
+            {/* Label */}
+            <text x={lx} y={ly - 6} fill={color} fontSize={9.5} fontWeight={600} textAnchor="middle">
+              {s.canonical_name.slice(0, 14)}
+            </text>
+            <text x={lx} y={ly + 6} fill={color} fontSize={8.5} textAnchor="middle" opacity={0.7}>
+              {s.current_pct.toFixed(1)}%{s.delta > 0 ? " ↑" : s.delta < 0 ? " ↓" : ""}
             </text>
           </g>
         )
       })}
 
       {/* Rotating sweep */}
-      <g style={{ transformOrigin: `${CX}px ${CY}px`, animation: "sonar-sweep 4s linear infinite" }}>
-        <line x1={CX} y1={CY} x2={CX + maxR + 20} y2={CY} stroke="#22c55e" strokeWidth={1.5} opacity={0.8} />
-        <path d={`M${CX},${CY} L${CX + maxR + 20},${CY} A${maxR + 20},${maxR + 20} 0 0,0 ${CX + (maxR+20) * Math.cos(0.3)},${CY - (maxR+20) * Math.sin(0.3)} Z`}
-          fill="#22c55e" opacity={0.04} />
+      <g style={{ transformOrigin: `${CX}px ${CY}px`, animation: "sonar-sweep 5s linear infinite" }}>
+        <line x1={CX} y1={CY} x2={CX} y2={CY - top.length * step * 0.9} stroke="#22c55e" strokeWidth={1.5} opacity={0.7} />
+        <path d={`M${CX},${CY} L${CX},${CY - top.length * step * 0.9} A${top.length * step * 0.9},${top.length * step * 0.9} 0 0,1 ${CX + (top.length * step * 0.9) * Math.sin(0.4)},${CY - (top.length * step * 0.9) * Math.cos(0.4)} Z`}
+          fill="#22c55e" opacity={0.06} />
       </g>
 
-      {/* Center */}
-      <circle cx={CX} cy={CY} r={5} fill="#fff" />
-      <circle cx={CX} cy={CY} r={2} fill="#0a0a0f" />
+      {/* Center dot */}
+      <circle cx={CX} cy={CY} r={6} fill="#111827" stroke="#22c55e" strokeWidth={1.5} />
+      <circle cx={CX} cy={CY} r={2.5} fill="#22c55e" />
     </svg>
   )
 }
@@ -281,43 +377,61 @@ function SonarView({ signals }: { signals: VelocitySignal[] }) {
 
 function TreemapPanel({ signals }: { signals: VelocitySignal[] }) {
   const [view, setView] = useState<"treemap" | "sonar">("treemap")
+  const containerRef = useRef<HTMLDivElement>(null)
   const svgRef = useRef<SVGSVGElement>(null)
-  const W = 380, H = 240
+  const H = 260
 
   useEffect(() => {
-    if (view !== "treemap" || !svgRef.current || signals.length === 0) return
+    if (view !== "treemap" || !svgRef.current || !containerRef.current || signals.length === 0) return
+    const W = containerRef.current.clientWidth || 380
     const svg = d3.select(svgRef.current)
     svg.selectAll("*").remove()
+    svg.attr("viewBox", `0 0 ${W} ${H}`)
 
-    const root = d3.hierarchy({ name: "market", children: signals.map(s => ({ name: s.canonical_name, value: s.current_pct, quadrant: s.quadrant })) })
+    const root = d3.hierarchy({
+      name: "market",
+      children: signals.map(s => ({ name: s.canonical_name, value: Math.max(s.current_pct, 1), quadrant: s.quadrant, pct: s.current_pct }))
+    })
       .sum((d: any) => d.value || 0)
       .sort((a, b) => (b.value || 0) - (a.value || 0))
 
-    d3.treemap<any>().size([W, H]).padding(2)(root)
+    d3.treemap<any>().size([W, H]).padding(3).round(true)(root)
 
-    const g = svg.append("g")
-
-    const leaves = g.selectAll("g").data(root.leaves()).join("g")
+    const leaves = svg.selectAll("g").data(root.leaves()).join("g")
       .attr("transform", (d: any) => `translate(${d.x0},${d.y0})`)
 
     leaves.append("rect")
       .attr("width", (d: any) => Math.max(0, d.x1 - d.x0))
       .attr("height", (d: any) => Math.max(0, d.y1 - d.y0))
       .attr("fill", (d: any) => zoneColor(d.data.quadrant || "automated"))
-      .attr("opacity", 0.5)
-      .attr("rx", 2)
+      .attr("opacity", 0.75)
+      .attr("rx", 4)
 
-    leaves.filter((d: any) => (d.x1 - d.x0) > 40 && (d.y1 - d.y0) > 20)
-      .append("text")
-      .attr("x", 4).attr("y", 12)
-      .attr("fill", "#fff").attr("font-size", 9)
-      .text((d: any) => d.data.name.slice(0, 12))
+    // Stroke border
+    leaves.append("rect")
+      .attr("width", (d: any) => Math.max(0, d.x1 - d.x0))
+      .attr("height", (d: any) => Math.max(0, d.y1 - d.y0))
+      .attr("fill", "none")
+      .attr("stroke", (d: any) => zoneColor(d.data.quadrant || "automated"))
+      .attr("stroke-width", 1)
+      .attr("opacity", 0.4)
+      .attr("rx", 4)
 
-    leaves.filter((d: any) => (d.x1 - d.x0) > 40 && (d.y1 - d.y0) > 32)
+    leaves.filter((d: any) => (d.x1 - d.x0) > 36 && (d.y1 - d.y0) > 18)
       .append("text")
-      .attr("x", 4).attr("y", 24)
-      .attr("fill", "rgba(255,255,255,0.6)").attr("font-size", 8)
-      .text((d: any) => `${d.data.value?.toFixed(1)}%`)
+      .attr("x", 6).attr("y", 15)
+      .attr("fill", "#fff").attr("font-size", 10).attr("font-weight", 600)
+      .text((d: any) => {
+        const w = d.x1 - d.x0
+        const maxChars = Math.floor(w / 6.5)
+        return d.data.name.slice(0, Math.max(4, maxChars))
+      })
+
+    leaves.filter((d: any) => (d.x1 - d.x0) > 36 && (d.y1 - d.y0) > 34)
+      .append("text")
+      .attr("x", 6).attr("y", 28)
+      .attr("fill", "rgba(255,255,255,0.75)").attr("font-size", 9)
+      .text((d: any) => `${d.data.pct?.toFixed(1)}%`)
 
   }, [view, signals])
 
@@ -333,9 +447,11 @@ function TreemapPanel({ signals }: { signals: VelocitySignal[] }) {
           <button className={`seg-btn ${view === "sonar" ? "active" : ""}`} onClick={() => setView("sonar")}>Sonar</button>
         </div>
       </div>
-      {view === "treemap"
-        ? <svg ref={svgRef} width="100%" height={H} viewBox={`0 0 ${W} ${H}`} />
-        : <SonarView signals={signals} />}
+      <div ref={containerRef} style={{ width: "100%" }}>
+        {view === "treemap"
+          ? <svg ref={svgRef} width="100%" height={H} />
+          : <SonarView signals={signals} />}
+      </div>
     </div>
   )
 }
@@ -396,7 +512,8 @@ function VelocityChart({ signals }: { signals: VelocitySignal[] }) {
 
 function MarketFuse({ clusters }: { clusters: ClusterFuse[] }) {
   const [showTip, setShowTip] = useState<string | null>(null)
-  const sorted = [...clusters].sort((a, b) => a.urgency_now - b.urgency_now)
+  // Top 6 by urgency, highest first
+  const sorted = [...clusters].sort((a, b) => b.urgency_now - a.urgency_now).slice(0, 6)
 
   return (
     <div>
@@ -491,8 +608,9 @@ function WordCloud({ signals }: { signals: VelocitySignal[] }) {
           )
         })}
       </div>
-      <div style={{ fontSize: 11, color: "#22c55e", flexShrink: 0 }}>
-        ● Live market data
+      <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "#22c55e", flexShrink: 0 }}>
+        <div className="live-dot" />
+        Live market data
       </div>
     </div>
   )
@@ -512,9 +630,11 @@ export default function Trending() {
     Promise.all([
       client.get("/history/velocity?limit=30"),
       client.get("/history/alerts"),
-    ]).then(([v, a]) => {
+      client.get("/history/clusters"),
+    ]).then(([v, a, c]) => {
       setVelocity(v.data)
       setAlerts(a.data)
+      setClusters(c.data)
       setLastRefresh(new Date())
     }).catch(() => {}).finally(() => setLoading(false))
   }
@@ -537,8 +657,9 @@ export default function Trending() {
           <p style={{ fontSize: 13, color: "var(--ink-3)" }}>Live skill demand signals, velocity tracking and market alerts</p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <div style={{ padding: "5px 12px", borderRadius: 20, background: "rgba(34,197,94,0.1)", border: "1px solid rgba(34,197,94,0.25)", fontSize: 12, color: "#22c55e" }}>
-            ● Live market
+          <div style={{ display: "flex", alignItems: "center", gap: 7, padding: "5px 12px", borderRadius: 20, background: "rgba(34,197,94,0.1)", border: "1px solid rgba(34,197,94,0.25)", fontSize: 12, color: "#22c55e" }}>
+            <div className="live-dot" />
+            Live market
           </div>
           <button onClick={load} className="btn-secondary" style={{ padding: "6px 14px", fontSize: 12 }}>
             {loading ? "Refreshing…" : "↻ Refresh"}
@@ -570,31 +691,11 @@ export default function Trending() {
       {/* Three visualization panels */}
       {velocity.length > 0 && (
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 16 }}>
-          {/* Panel 1 — mini constellation placeholder */}
-          <div style={{ background: "var(--card)", border: "1px solid var(--border)", borderRadius: 12, padding: 20 }}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: "#fff", marginBottom: 4 }}>Skill Constellation</div>
-            <div style={{ fontSize: 11, color: "var(--ink-3)", marginBottom: 12 }}>Market-wide co-occurrence map</div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-              {velocity.slice(0, 12).map(s => {
-                const zc = zoneColor(s.quadrant || "leverage")
-                const r = 8 + (s.current_pct / 100) * 14
-                return (
-                  <div key={s.canonical_name} title={s.canonical_name}
-                    style={{
-                      width: r * 2, height: r * 2, borderRadius: "50%",
-                      background: zc + "cc", border: `2px solid ${zc}`,
-                      display: "flex", alignItems: "center", justifyContent: "center",
-                      fontSize: 8, color: "#fff", flexShrink: 0,
-                    }}>
-                    {s.canonical_name.slice(0, 2)}
-                  </div>
-                )
-              })}
-            </div>
-          </div>
+          {/* Panel 1 — Skill Constellation */}
+          <ConstellationPanel signals={velocity} />
 
           {/* Panel 2 — Sankey */}
-          <SankeyPanel />
+          <SankeyPanel signals={velocity} />
 
           {/* Panel 3 — Treemap / Sonar */}
           <TreemapPanel signals={velocity} />

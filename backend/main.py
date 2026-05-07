@@ -22,9 +22,25 @@ logger = get_logger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("startup", service="job-intelligence-agent", env=settings.APP_ENV)
+    # Mark any scans that were left in_progress from a previous crashed session
+    await _cleanup_stale_scans()
     yield
     await engine.dispose()
     logger.info("shutdown", service="job-intelligence-agent")
+
+
+async def _cleanup_stale_scans():
+    """Any scan still in_progress at startup was orphaned by a crash — mark failed."""
+    from sqlalchemy import text
+    from database import AsyncSessionLocal
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            text("UPDATE scans SET status='failed', error_message='Server restarted mid-scan' "
+                 "WHERE status IN ('in_progress', 'started')")
+        )
+        if result.rowcount:
+            logger.warning("stale_scans_reset", count=result.rowcount)
+        await db.commit()
 
 
 app = FastAPI(

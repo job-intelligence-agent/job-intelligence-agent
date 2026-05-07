@@ -1,4 +1,5 @@
 import json
+from collections import defaultdict
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Query
@@ -9,7 +10,7 @@ from sqlalchemy import select, desc
 from database import get_db
 from models.scan import Scan
 from models.skill import Skill, SkillHistory
-from api.schemas import ScanSummary, VelocitySignal, DriftRecord
+from api.schemas import ScanSummary, VelocitySignal, DriftRecord, ClusterUrgency
 
 router = APIRouter()
 
@@ -177,6 +178,66 @@ async def get_alerts(
 
     alerts.sort(key=lambda a: abs(a.delta), reverse=True)
     return alerts
+
+
+@router.get("/clusters", response_model=List[ClusterUrgency])
+async def get_clusters(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Cluster-level urgency aggregated from the most recent completed scan's skills.
+    """
+    scan_result = await db.execute(
+        select(Scan)
+        .where(Scan.status == "completed")
+        .order_by(desc(Scan.triggered_at))
+        .limit(1)
+    )
+    scan = scan_result.scalar_one_or_none()
+    if scan is None:
+        return []
+
+    skill_result = await db.execute(select(Skill).where(Skill.scan_id == scan.id))
+    skills = skill_result.scalars().all()
+
+    grouped: dict[str, list[Skill]] = defaultdict(list)
+    for s in skills:
+        cid = s.cluster_id or "cluster_0_other"
+        grouped[cid].append(s)
+
+    result = []
+    for cluster_id, cluster_skills in grouped.items():
+        urgency_values = [s.urgency_score or 5.0 for s in cluster_skills]
+        avg_urgency = sum(urgency_values) / len(urgency_values)
+        parts = cluster_id.split("_", 2)
+        cluster_name = parts[2].replace("_", " ").title() if len(parts) > 2 else cluster_id
+        result.append(ClusterUrgency(
+            cluster_id=cluster_id,
+            cluster_name=cluster_name,
+            skills=[s.canonical_name for s in cluster_skills],
+            urgency_now=round(avg_urgency, 1),
+            urgency_6m=round(min(10.0, avg_urgency * 1.1), 1),
+            urgency_12m=round(min(10.0, avg_urgency * 1.2), 1),
+            urgency_24m=round(min(10.0, avg_urgency * 1.35), 1),
+        ))
+
+    result.sort(key=lambda c: c.urgency_now, reverse=True)
+    # Merge clusters with only 1 skill into an "Other" bucket to reduce noise
+    top = [c for c in result if len(c.skills) > 1]
+    singles = [c for c in result if len(c.skills) == 1]
+    if singles:
+        avg_u = sum(c.urgency_now for c in singles) / len(singles)
+        top.append(ClusterUrgency(
+            cluster_id="cluster_other",
+            cluster_name="Other Skills",
+            skills=[s for c in singles for s in c.skills],
+            urgency_now=round(avg_u, 1),
+            urgency_6m=round(min(10.0, avg_u * 1.1), 1),
+            urgency_12m=round(min(10.0, avg_u * 1.2), 1),
+            urgency_24m=round(min(10.0, avg_u * 1.35), 1),
+        ))
+    top.sort(key=lambda c: c.urgency_now, reverse=True)
+    return top[:10]
 
 
 @router.get("/drift", response_model=List[DriftRecord])

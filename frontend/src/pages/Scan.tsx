@@ -109,12 +109,31 @@ export default function Scan() {
   const [sources, setSources] = useState(["greenhouse", "lever", "indeed", "naukri", "workday"])
   const [estimate, setEstimate] = useState<Estimate | null>(null)
   const [rateStatus, setRateStatus] = useState<RateStatus | null>(null)
-  const [scanId, setScanId] = useState<number | null>(null)
-  const [scanStatus, setScanStatus] = useState<string | null>(null)
+  const [scanId, setScanId] = useState<number | null>(() => {
+    const s = localStorage.getItem("jia_active_scan_id")
+    return s ? parseInt(s) : null
+  })
+  const [scanStatus, setScanStatus] = useState<string | null>(() =>
+    localStorage.getItem("jia_active_scan_status")
+  )
   const [jobsProcessed, setJobsProcessed] = useState(0)
   const [currentStage, setCurrentStage] = useState<string | undefined>()
   const [error, setError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
+
+  // On mount, if we have a stored scan that's not terminal, fetch its current status
+  useEffect(() => {
+    const storedId = localStorage.getItem("jia_active_scan_id")
+    const storedStatus = localStorage.getItem("jia_active_scan_status")
+    if (storedId && storedStatus && !["completed", "failed", "cancelled"].includes(storedStatus)) {
+      client.get(`/scan/${storedId}/status`).then(r => {
+        setScanStatus(r.data.status)
+        setJobsProcessed(r.data.total_jobs_processed || 0)
+        setCurrentStage(r.data.source_progress?.current_stage)
+        localStorage.setItem("jia_active_scan_status", r.data.status)
+      }).catch(() => {})
+    }
+  }, [])
 
   useEffect(() => {
     client.get(`/scan/estimate?tier=${tier}`).then(r => setEstimate(r.data)).catch(() => {})
@@ -135,6 +154,10 @@ export default function Scan() {
         setScanStatus(r.data.status)
         setJobsProcessed(r.data.total_jobs_processed || 0)
         setCurrentStage(r.data.source_progress?.current_stage)
+        localStorage.setItem("jia_active_scan_status", r.data.status)
+        if (["completed", "failed", "cancelled"].includes(r.data.status)) {
+          localStorage.removeItem("jia_active_scan_id")
+        }
       } catch {}
     }, 2000)
     return () => clearInterval(iv)
@@ -153,6 +176,8 @@ export default function Scan() {
       setScanStatus("started")
       setJobsProcessed(0)
       setCurrentStage(undefined)
+      localStorage.setItem("jia_active_scan_id", String(r.data.scan_id))
+      localStorage.setItem("jia_active_scan_status", "started")
     } catch (e: any) {
       setError(e?.response?.data?.detail || e?.message || "Failed to start scan")
     } finally {

@@ -3,6 +3,7 @@ Structured JSON logger — every significant agent action logs a standard set
 of fields: agent_name, operation, source, duration_ms, tokens_used,
 tokens_cost_usd, status, error.
 """
+import json
 import logging
 import time
 from contextlib import contextmanager
@@ -14,6 +15,16 @@ from config import settings
 # ---------------------------------------------------------------------------
 # One-time structlog configuration
 # ---------------------------------------------------------------------------
+
+def _admin_buffer_processor(logger: Any, method: str, event_dict: dict) -> dict:
+    """Push every log entry into the admin in-memory buffer for the SSE stream."""
+    try:
+        from api.routes.admin import append_log
+        append_log(dict(event_dict))
+    except Exception:
+        pass
+    return event_dict
+
 
 def _configure():
     level = getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO)
@@ -30,6 +41,7 @@ def _configure():
             structlog.processors.TimeStamper(fmt="iso"),
             structlog.processors.StackInfoRenderer(),
             structlog.processors.format_exc_info,
+            _admin_buffer_processor,
             structlog.processors.JSONRenderer(),
         ],
         wrapper_class=structlog.make_filtering_bound_logger(level),

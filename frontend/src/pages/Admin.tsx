@@ -163,8 +163,11 @@ export default function Admin() {
   ];
 
   return (
-    <div className="max-w-4xl">
-      <SectionHeader title="Admin" subtitle="System health, costs, keys and live logs" />
+    <div style={{ maxWidth: 980, margin: "0 auto", width: "100%" }}>
+      <div style={{ textAlign: "center", marginBottom: 40 }}>
+        <h1 style={{ fontSize: 40, fontWeight: 800, color: "var(--ink-1)", letterSpacing: "-1px", marginBottom: 10 }}>Admin</h1>
+        <p style={{ fontSize: 15, color: "var(--ink-3)" }}>System health, costs, keys and live logs</p>
+      </div>
 
       <SegControl<Tab> tabs={tabs} active={tab} onChange={setTab} />
 
