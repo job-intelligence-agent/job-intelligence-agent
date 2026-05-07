@@ -43,7 +43,13 @@ class ScanStartRequest(BaseModel):
     tier: int = Field(..., ge=1, description="Number of jobs to scan (e.g. 20, 50, 100)")
     role_target: Optional[str] = None
     role_target_source: Optional[str] = "current_background"  # current_background | user_specified | agent_suggested
-    sources: List[str] = ["greenhouse", "lever", "indeed", "naukri", "workday"]
+    sources: List[str] = [
+        "greenhouse", "lever",          # ATS boards
+        "linkedin", "linkedin_jobspy",  # LinkedIn: guest API + JobSpy
+        "indeed", "glassdoor",          # JobSpy-backed
+        "ziprecruiter", "google",       # JobSpy-backed
+        "naukri",                       # India market
+    ]
 
 
 class ScanStartResponse(BaseModel):

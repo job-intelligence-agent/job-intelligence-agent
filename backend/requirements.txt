@@ -20,6 +20,7 @@ brotli==1.2.0          # Brotli decompression for sites that respond with Conten
 
 # Scraping
 playwright==1.48.0
+python-jobspy>=0.1.0   # LinkedIn, Indeed, Glassdoor, ZipRecruiter, Google Jobs
 
 # NLP
 spacy==3.8.2

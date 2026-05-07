@@ -13,13 +13,24 @@ from services.logger import get_logger, timed_operation
 
 logger = get_logger("scrape_agent")
 
-# Source name → scraper class import path
-_SCRAPER_MAP = {
-    "greenhouse": ("scrapers.greenhouse", "GreenhouseScraper"),
-    "lever":      ("scrapers.lever",      "LeverScraper"),
-    "indeed":     ("scrapers.indeed",     "IndeedScraper"),
-    "naukri":     ("scrapers.naukri",     "NaukriScraper"),
-    "workday":    ("scrapers.workday",    "WorkdayScraper"),
+# Source name → (module_path, class_name, kwargs)
+# kwargs are passed to the scraper constructor — used by JobSpyScraper to
+# select which site(s) to scrape without creating separate subclasses.
+_SCRAPER_MAP: dict[str, tuple] = {
+    # ATS / company boards (structured JSON APIs)
+    "greenhouse":     ("scrapers.greenhouse",     "GreenhouseScraper",  {}),
+    "lever":          ("scrapers.lever",          "LeverScraper",       {}),
+    "workday":        ("scrapers.workday",        "WorkdayScraper",     {}),
+    # India market
+    "naukri":         ("scrapers.naukri",         "NaukriScraper",      {}),
+    # LinkedIn — two paths: direct guest API (faster) + JobSpy (richer)
+    "linkedin":       ("scrapers.linkedin_guest", "LinkedInGuestScraper", {}),
+    "linkedin_jobspy":("scrapers.jobspy_scraper", "JobSpyScraper",      {"sites": ["linkedin"]}),
+    # JobSpy-backed sources (Indeed, Glassdoor, ZipRecruiter, Google Jobs)
+    "indeed":         ("scrapers.jobspy_scraper", "JobSpyScraper",      {"sites": ["indeed"]}),
+    "glassdoor":      ("scrapers.jobspy_scraper", "JobSpyScraper",      {"sites": ["glassdoor"]}),
+    "ziprecruiter":   ("scrapers.jobspy_scraper", "JobSpyScraper",      {"sites": ["zip_recruiter"]}),
+    "google":         ("scrapers.jobspy_scraper", "JobSpyScraper",      {"sites": ["google"]}),
 }
 
 
@@ -91,11 +102,11 @@ class ScrapeAgent(BaseAgent):
         role_target: str,
     ) -> list[dict]:
         """Instantiate the appropriate scraper and run it."""
-        module_path, class_name = _SCRAPER_MAP[source]
+        module_path, class_name, kwargs = _SCRAPER_MAP[source]
         import importlib
         module = importlib.import_module(module_path)
         scraper_cls = getattr(module, class_name)
-        scraper = scraper_cls()
+        scraper = scraper_cls(**kwargs)
         return await scraper.fetch(role=_expand_role(role_target) or "", limit=limit)
 
 
