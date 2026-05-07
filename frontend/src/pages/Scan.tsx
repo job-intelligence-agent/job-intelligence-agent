@@ -22,11 +22,14 @@ const TIERS = [
 ]
 
 const SOURCES = [
-  { id: "greenhouse", label: "Greenhouse", icon: "🌱" },
-  { id: "lever", label: "Lever", icon: "⚙️" },
-  { id: "indeed", label: "Indeed", icon: "🔍" },
-  { id: "naukri", label: "Naukri", icon: "🌏" },
-  { id: "workday", label: "Workday", icon: "💼" },
+  { id: "greenhouse",    label: "Greenhouse",   icon: "🌱" },
+  { id: "lever",        label: "Lever",        icon: "⚙️" },
+  { id: "linkedin",     label: "LinkedIn",     icon: "💼" },
+  { id: "indeed",       label: "Indeed",       icon: "🔍" },
+  { id: "glassdoor",    label: "Glassdoor",    icon: "🚪" },
+  { id: "ziprecruiter", label: "ZipRecruiter", icon: "📮" },
+  { id: "google",       label: "Google Jobs",  icon: "🔎" },
+  { id: "naukri",       label: "Naukri",       icon: "🌏" },
 ]
 
 const STAGES: Record<string, { label: string; pct: number; icon: string }> = {
@@ -106,7 +109,7 @@ export default function Scan() {
   const [tier, setTier] = useState(50)
   const [role, setRole] = useState(() => localStorage.getItem("jia_role_target") || "")
   const [roleSource] = useState(() => localStorage.getItem("jia_role_target_source") || "current_background")
-  const [sources, setSources] = useState(["greenhouse", "lever", "indeed", "naukri", "workday"])
+  const [sources, setSources] = useState(["greenhouse", "lever", "linkedin", "indeed", "glassdoor", "ziprecruiter", "google", "naukri"])
   const [estimate, setEstimate] = useState<Estimate | null>(null)
   const [rateStatus, setRateStatus] = useState<RateStatus | null>(null)
   const [scanId, setScanId] = useState<number | null>(() => {
