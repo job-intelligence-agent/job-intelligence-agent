@@ -1,5 +1,11 @@
 # JIA — Job Intelligence Agent
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/job-intelligence-agent/job-intelligence-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/job-intelligence-agent/job-intelligence-agent/actions/workflows/ci.yml)
+[![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/downloads/)
+[![Docker Compose](https://img.shields.io/badge/docker-compose-2496ED.svg)](https://docs.docker.com/compose/)
+[![Code of Conduct](https://img.shields.io/badge/code%20of%20conduct-Contributor%20Covenant%202.1-purple.svg)](CODE_OF_CONDUCT.md)
+
 > A locally-run pipeline that scrapes job postings, scores skills against AI displacement risk,
 > compares your resume to live market demand, and surfaces honest signal — not vanity metrics.
 
@@ -13,6 +19,20 @@ This README is the operator's manual. Sections are ordered shallow-first (read t
 get running), then deep (data model + contributing). A separate **Troubleshooting** section
 at the bottom collects the curl one-liners and debug snippets you'll want when something
 breaks.
+
+## Project documents
+
+| Document | Purpose |
+|---|---|
+| [`README.md`](README.md) | This file — full operator's manual |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to propose changes, code style, scraper review process |
+| [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | Behavioural expectations (Contributor Covenant 2.1) |
+| [`SECURITY.md`](SECURITY.md) | How to report security vulnerabilities |
+| [`ETHICS.md`](ETHICS.md) | Binding rules for adding scrape sources |
+| [`LEGAL.md`](LEGAL.md) | Per-source ToS posture |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release history (Keep-a-Changelog format) |
+| [`V2_ROADMAP.md`](V2_ROADMAP.md) | What's planned for v2; what's explicitly off the table for v1 |
+| [`LICENSE`](LICENSE) | MIT |
 
 ---
 
@@ -103,7 +123,15 @@ completion).
 
 ## Quickstart
 
-Three minutes from `git clone` to your first scan, on Linux / macOS / WSL2.
+Three minutes from `git clone` to your first scan. Runs anywhere Docker runs:
+
+| Platform | Status | Notes |
+|---|---|---|
+| **Linux** (native) | ✅ Fully supported | Recommended for production scraping (host networking unlocks Workday) |
+| **Windows + Docker Desktop** | ✅ Fully supported | Use the WSL2 backend in Docker Desktop's settings if available; Hyper-V backend also works |
+| **Windows + WSL2 + Docker** | ✅ Fully supported | Recommended for Windows developers |
+| **macOS + Docker Desktop** (Intel or Apple Silicon) | ✅ Fully supported | Same as Windows Docker Desktop |
+| **Bare-metal / Linux server (no Docker)** | ⚠️ Possible | Run uvicorn + npm dev directly; not the documented path |
 
 ### Prerequisites
 
@@ -111,6 +139,11 @@ Three minutes from `git clone` to your first scan, on Linux / macOS / WSL2.
 - An **OpenRouter API key** ([openrouter.ai](https://openrouter.ai/)) for the LLM calls.
   Free tier works for several scans; the deep scan tier costs ~$0.03 in tokens.
 - ~2 GB free disk for images, browser binaries, and SQLite data.
+
+**Windows users:** the shell commands below are written for bash. The most painless
+options are **Git Bash** (installs alongside Git for Windows), **WSL2** (recommended
+for any Docker Desktop user), or **PowerShell 7+** (modern PowerShell ships `curl.exe`
+that behaves close enough). In bare `cmd.exe` some pipes won't work as written.
 
 ### 1. Clone and configure
 
