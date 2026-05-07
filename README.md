@@ -20,6 +20,32 @@ get running), then deep (data model + contributing). A separate **Troubleshootin
 at the bottom collects the curl one-liners and debug snippets you'll want when something
 breaks.
 
+## 🤖 The elephant in the repo
+
+A tool that scores how much AI is replacing humans was, in significant part, **built with AI
+assistance**. Several commits in this repo's history credit "Claude" as a co-author. Yes, we
+are aware of the recursion. No, we did not stop to install the irony alarm.
+
+Here's the honest split:
+
+- **Architectural decisions, mission, editorial calls** about what to build and what fakery
+  to *delete* — those are human. ("Don't multiply `urgency_now` by 1.2 and call it a 12-month
+  forecast" was a human-vetoed idea, not a machine-generated one.)
+- **The code those decisions produced** — a human–AI collaboration. Every line shipped
+  here was reviewed and merged by a human.
+- **The displacement scores you'll see in the UI** — produced by an LLM at scan time, with
+  honest confidence labels. Read [`backend/agents/displacement_agent.py`](backend/agents/displacement_agent.py)
+  and the prompt it uses if you want to know exactly what's being asked.
+
+If your reaction is *"so the tool that tells me my skills will be replaced by AI was made
+by AI?"* — yes. Welcome to 2026. You will see this disclosure on more software in the
+coming years; better to be early and obvious about it than late and sheepish.
+
+If your reaction is *"can I trust the output, then?"* — JIA's pitch is the same answer any
+honest tool gives: don't trust, verify. Run a scan, compare the displacement scores against
+your own intuition, sanity-check the gap analysis, look at the source code. The tool's
+value is in the data you can verify, not the bibliography.
+
 ## Project documents
 
 | Document | Purpose |
