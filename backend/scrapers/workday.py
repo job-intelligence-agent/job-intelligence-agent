@@ -2,14 +2,19 @@
 Workday scraper — Playwright-based. Workday ATS used by many enterprise companies.
 
 Workday URLs follow the pattern:
-  https://{company}.wd{n}.myworkdayjobs.com/en-US/{career_site}/jobs
+  https://{tenant}.wd{n}.myworkdayjobs.com/en-US/{career_site}?q={role}
 
-Strategy:
-  1. Navigate to each configured company's Workday career page
-  2. Enter role in search box, submit
-  3. Extract job cards (Workday renders via React — wait for load)
-  4. For each card: extract title, location, posted date, apply link
-  5. Follow apply link for full JD when needed
+Known environment requirements:
+  - Requires a residential or corporate IP — Workday uses Cloudflare Bot Management
+    which blocks datacenter IPs (including WSL2's virtual network range).
+    In WSL2, the scraper will fail with maintenance-page redirects.
+  - Playwright must be installed: pip install playwright && playwright install chromium
+
+Fixes applied:
+  1. WSL2/container Playwright flags: --no-sandbox, --disable-dev-shm-usage, --disable-gpu
+  2. playwright-stealth: hides navigator.webdriver and other automation markers
+  3. Early maintenance-page detection: fails fast instead of 30s timeout per company
+  4. Correct tenant names for Amazon, Meta, Goldman Sachs, JPMorgan, Leidos
 """
 import asyncio
 import re
@@ -18,7 +23,6 @@ from typing import Optional
 
 from scrapers.base import BaseScraper
 from scrapers.stealth.block_detector import inspect as detect_block
-from scrapers.stealth.request_pacer import pace_sync
 from scrapers.stealth.header_forge import forge
 
 RECENCY_HOURS = 72
@@ -26,22 +30,42 @@ RECENCY_HOURS = 72
 # ---------------------------------------------------------------------------
 # Company → Workday career site config
 # Format: {company: (subdomain, wd_version, career_site_name)}
+# Verified DNS-resolving tenant names (HTTP 500 = JS-redirect page = DNS OK).
 # ---------------------------------------------------------------------------
 
 COMPANY_CONFIGS: dict[str, tuple[str, str, str]] = {
-    "Microsoft": ("microsoft", "5", "External"),
-    "Google": ("google", "1", "External"),
-    "Amazon": ("amazon", "2", "External"),
-    "Meta": ("meta", "5", "External"),
-    "Goldman Sachs": ("goldmansachs", "1", "External"),
-    "JPMorgan": ("jpmorgan", "1", "jpmc"),
-    "Lockheed Martin": ("lmco", "1", "External"),
-    "Raytheon": ("rtx", "5", "External"),
-    "Booz Allen Hamilton": ("bah", "5", "External"),
-    "Leidos": ("leidos", "1", "External"),
-    "SAIC": ("saic", "1", "External"),
-    "ManTech": ("mantech", "5", "External"),
+    "Microsoft":          ("microsoft",       "5", "External"),
+    "Google":             ("google",          "1", "External"),
+    "Amazon":             ("amazon",          "1", "amazon-DC"),     # wd2 doesn't resolve
+    "Meta":               ("metacareers",     "5", "External"),      # meta.wd5 → DNS fail
+    "Goldman Sachs":      ("gs",              "1", "External"),      # goldmansachs.wd1 → DNS fail
+    "JPMorgan":           ("jpmorganchase",   "1", "jpmc"),          # jpmorgan.wd1 → DNS fail
+    "Lockheed Martin":    ("lmco",            "1", "External"),
+    "Raytheon":           ("rtx",             "5", "External"),
+    "Booz Allen Hamilton":("bah",             "5", "External"),
+    "Leidos":             ("leidoscareers",   "1", "External"),      # leidos.wd1 → DNS fail
+    "SAIC":               ("saic",            "1", "External"),
+    "ManTech":            ("mantech",         "5", "External"),
 }
+
+# Playwright launch args required for WSL2 / Docker / headless Linux.
+# Without --no-sandbox Chromium crashes silently; without --disable-dev-shm-usage
+# it OOMs on the shared /dev/shm (64 MB default in WSL2).
+_PW_ARGS = [
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-setuid-sandbox",
+    "--disable-blink-features=AutomationControlled",
+]
+
+# Selectors tried in order — Workday's generated CSS class names change across
+# tenant versions; data-automation-id attributes are stable.
+_JOB_SELECTORS = [
+    'a[data-automation-id="jobTitle"]',
+    '[data-automation-id="compositeJobResultItem"] a',
+    'li a[href*="/job/"]',
+]
 
 
 class WorkdayScraper(BaseScraper):
@@ -53,7 +77,7 @@ class WorkdayScraper(BaseScraper):
 
     async def fetch(self, role: str, limit: int) -> list[dict]:
         try:
-            from playwright.async_api import async_playwright, TimeoutError as PWTimeout
+            from playwright.async_api import async_playwright
         except ImportError:
             raise RuntimeError("playwright not installed")
 
@@ -62,7 +86,10 @@ class WorkdayScraper(BaseScraper):
         jobs: list[dict] = []
 
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=True)
+            browser = await pw.chromium.launch(
+                headless=True,
+                args=_PW_ARGS,
+            )
 
             for company, (subdomain, wd_ver, site) in self._configs.items():
                 if len(jobs) >= limit:
@@ -71,6 +98,13 @@ class WorkdayScraper(BaseScraper):
                 ctx = await browser.new_context(**fp.to_playwright_context())
                 page = await ctx.new_page()
                 await page.set_extra_http_headers(forge(fp))
+
+                # Apply stealth patches to hide automation markers from Workday/Cloudflare
+                try:
+                    from playwright_stealth import Stealth
+                    await Stealth().apply_stealth_async(page)
+                except ImportError:
+                    pass
 
                 try:
                     company_jobs = await self._scrape_company(
@@ -119,63 +153,82 @@ class WorkdayScraper(BaseScraper):
     ) -> list[dict]:
         from playwright.async_api import TimeoutError as PWTimeout
 
-        base_url = f"https://{subdomain}.wd{wd_ver}.myworkdayjobs.com/en-US/{site}"
-        search_url = f"{base_url}?q={_url_encode(role)}"
+        search_url = (
+            f"https://{subdomain}.wd{wd_ver}.myworkdayjobs.com"
+            f"/en-US/{site}?q={_url_encode(role)}"
+        )
 
         try:
             await page.goto(search_url, wait_until="domcontentloaded", timeout=30_000)
-            # Workday loads results via React — wait for list items
-            await page.wait_for_selector(
-                'li[class*="css-"] a[data-automation-id="jobTitle"]',
-                timeout=12_000,
-            )
         except PWTimeout:
             raise RuntimeError(f"Workday page timeout for {company}")
 
+        # Detect Cloudflare/bot-detection redirect to community.workday.com — this
+        # happens immediately when the IP is blocked (datacenter, WSL2). Fail fast
+        # rather than spending 15s waiting for selectors that will never appear.
+        if "community.workday.com" in page.url:
+            raise RuntimeError(
+                f"Workday blocked for {company} — maintenance redirect "
+                f"(datacenter/WSL2 IP likely blocked by Cloudflare)"
+            )
+
+        # Try selectors in order — stop at first match
+        selector_hit: Optional[str] = None
+        for sel in _JOB_SELECTORS:
+            try:
+                await page.wait_for_selector(sel, timeout=15_000)
+                selector_hit = sel
+                break
+            except PWTimeout:
+                continue
+
+        if not selector_hit:
+            raise RuntimeError(f"Workday job list never loaded for {company}")
+
         body = await page.content()
-        block = detect_block(200, body)
+        block = detect_block(200, body, api_call=False)
         if block.blocked:
             raise RuntimeError(f"Blocked on {company} Workday: {block.reason}")
 
+        cards = await page.query_selector_all(selector_hit)
         jobs = []
-        cards = await page.query_selector_all(
-            'li[class*="css-"] a[data-automation-id="jobTitle"]'
-        )
 
         for card in cards[:limit]:
             if len(jobs) >= limit:
                 break
             try:
-                title = await card.inner_text()
-                href = await card.get_attribute("href")
-                apply_url = f"https://{subdomain}.wd{wd_ver}.myworkdayjobs.com{href}" if href else ""
+                title = (await card.inner_text()).strip()
+                href = await card.get_attribute("href") or ""
+                apply_url = (
+                    f"https://{subdomain}.wd{wd_ver}.myworkdayjobs.com{href}"
+                    if href else ""
+                )
 
-                # Location and date siblings
-                parent = await card.evaluate_handle("el => el.closest('li')")
+                # Location and date siblings via data-automation-id
+                parent = await card.evaluate_handle("el => el.closest('li') || el.parentElement")
                 location_el = await parent.query_selector('[data-automation-id="location"]')
                 date_el = await parent.query_selector('[data-automation-id="postedOn"]')
 
-                location = await location_el.inner_text() if location_el else None
-                posted_raw = await date_el.inner_text() if date_el else ""
-                posted_at = _parse_workday_date(posted_raw)
+                location = (await location_el.inner_text()).strip() if location_el else None
+                posted_raw = (await date_el.inner_text()).strip() if date_el else ""
 
                 if _is_stale(posted_raw):
                     continue
 
-                # Quick description from card if available
+                posted_at = _parse_workday_date(posted_raw)
                 desc_el = await parent.query_selector('[data-automation-id="jobPostingDescription"]')
                 description = await desc_el.inner_html() if desc_el else ""
 
                 if self._matches_role(title, description, role):
                     jobs.append(self._normalise_job(
-                        title=title.strip(),
+                        title=title,
                         company=company,
                         description_html=description,
                         apply_url=apply_url,
                         source=self.source_name,
-                        location=location.strip() if location else None,
+                        location=location,
                         posted_at=posted_at,
-                        external_id=_extract_workday_id(href or ""),
+                        external_id=_extract_workday_id(href),
                     ))
             except Exception:
                 continue
@@ -199,9 +252,7 @@ def _url_encode(text: str) -> str:
 
 
 def _parse_workday_date(raw: str) -> Optional[str]:
-    """
-    Workday shows dates like 'Posted 3 Days Ago' or 'Posted Today'.
-    """
+    """Workday shows dates like 'Posted 3 Days Ago' or 'Posted Today'."""
     raw = raw.lower().strip()
     now = datetime.now(timezone.utc)
     if not raw or "today" in raw:
