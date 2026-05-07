@@ -4,7 +4,9 @@ Provides: stealth-layer wiring, block detection, retry logic,
 structured logging, and the normalised job dict contract.
 """
 import asyncio
+import gzip
 import re
+import zlib
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from typing import Optional
@@ -61,6 +63,7 @@ class BaseScraper(ABC):
         api_call: bool = False,
         origin: Optional[str] = None,
         timeout: float = 30.0,
+        extra_headers: Optional[dict] = None,
     ) -> tuple[int, str, dict]:
         """
         Make a GET request with stealth headers and block detection.
@@ -77,6 +80,8 @@ class BaseScraper(ABC):
                 headers = forge_api(fp, origin)
             else:
                 headers = forge(fp)
+            if extra_headers:
+                headers = {**headers, **extra_headers}
 
             try:
                 async with httpx.AsyncClient(
@@ -85,7 +90,7 @@ class BaseScraper(ABC):
                 ) as client:
                     resp = await client.get(url, headers=headers, params=params)
 
-                body = resp.text
+                body = _decode_body(resp)
                 result = detect_block(resp.status_code, body, dict(resp.headers))
 
                 if result.blocked:
@@ -273,6 +278,31 @@ class BaseScraper(ABC):
 # ---------------------------------------------------------------------------
 # HTML stripping
 # ---------------------------------------------------------------------------
+
+def _decode_body(resp: httpx.Response) -> str:
+    """
+    Decode response body respecting Content-Encoding.
+    httpx stops auto-decompressing when the caller manually sets Accept-Encoding,
+    so we decompress explicitly here.
+    """
+    encoding = resp.headers.get("content-encoding", "").lower()
+    raw = resp.content  # always the raw bytes
+    try:
+        if "gzip" in encoding:
+            return gzip.decompress(raw).decode("utf-8", errors="replace")
+        if "deflate" in encoding:
+            return zlib.decompress(raw).decode("utf-8", errors="replace")
+        if "br" in encoding:
+            try:
+                import brotli
+                return brotli.decompress(raw).decode("utf-8", errors="replace")
+            except ImportError:
+                pass
+    except Exception:
+        pass
+    # Fallback: let httpx decode normally (works when Accept-Encoding not manually set)
+    return resp.text
+
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s{2,}")

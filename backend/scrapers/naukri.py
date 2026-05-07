@@ -1,183 +1,232 @@
 """
-Naukri scraper — Playwright-based. Relatively scrape-friendly structure.
-Primary market: India. Useful for global remote roles and India-based positions.
+Naukri scraper — uses Naukri's internal v2 JSON API (no Playwright, no CAPTCHA).
 
-Strategy:
-  1. Search: /jobs-listings/{role}-jobs  (Naukri uses URL-encoded role in path)
-  2. Job cards load via JS — wait for selector before extracting
-  3. Each card has apply link directly accessible without detail page visit
-  4. Full JD available in card expand or detail page
+v3 requires reCAPTCHA; v2 works freely with the correct appid/systemid headers.
+Returns up to 20 jobs per page; we paginate up to MAX_PAGES.
+
+Field mapping (v2 keys → normalised job dict):
+  post          → title
+  companyName   → company
+  jobDesc       → description_html
+  urlStr        → apply_url
+  cityfield     → location (first city token)
+  jobId         → external_id
+  addDate       → posted_at
+  SALARY_VAR    → salary_raw
 """
-import asyncio
+import json
 import re
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 from scrapers.base import BaseScraper
-from scrapers.stealth.block_detector import inspect as detect_block
-from scrapers.stealth.request_pacer import pace_sync
-from scrapers.stealth.header_forge import forge
 
-NAUKRI_BASE = "https://www.naukri.com"
+NAUKRI_API_V2 = "https://www.naukri.com/jobapi/v2/search"
+NAUKRI_ORIGIN = "https://www.naukri.com"
 RECENCY_HOURS = 72
+PAGE_SIZE = 20
+MAX_PAGES = 5
+
+_NAUKRI_HEADERS = {
+    "appid": "109",
+    "systemid": "Naukri",
+    "Referer": f"{NAUKRI_ORIGIN}/",
+    "Accept": "application/json",
+}
 
 
 class NaukriScraper(BaseScraper):
     source_name = "naukri"
 
     async def fetch(self, role: str, limit: int) -> list[dict]:
-        try:
-            from playwright.async_api import async_playwright, TimeoutError as PWTimeout
-        except ImportError:
-            raise RuntimeError("playwright not installed")
-
         self._rotate_fingerprint()
-        fp = self._fingerprint
-        jobs: list[dict] = []
 
-        async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=True)
-            ctx = await browser.new_context(**fp.to_playwright_context())
-            page = await ctx.new_page()
-            await page.set_extra_http_headers(forge(fp))
+        fresh: list[dict] = []
+        backfill: list[dict] = []
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=RECENCY_HOURS)
+
+        for page in range(1, MAX_PAGES + 1):
+            if len(fresh) + len(backfill) >= limit * 2:
+                break
 
             try:
-                role_slug = _role_to_slug(role)
-                url = f"{NAUKRI_BASE}/{role_slug}-jobs"
+                raw_jobs = await self._fetch_page(role, page)
+            except RuntimeError as e:
+                self.logger.warning(
+                    "page_failed",
+                    source=self.source_name,
+                    page=page,
+                    error=str(e),
+                )
+                break
 
-                try:
-                    await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-                    # Naukri cards load via JS — wait for article elements
-                    await page.wait_for_selector("article.jobTuple", timeout=10_000)
-                except PWTimeout:
-                    self.logger.warning(
-                        "page_timeout", source=self.source_name, url=url
-                    )
-                    return jobs
+            if not raw_jobs:
+                break
 
-                body = await page.content()
-                block = detect_block(200, body)
-                if block.blocked:
-                    self.logger.warning(
-                        "block_detected",
-                        source=self.source_name,
-                        reason=block.reason,
-                    )
-                    return jobs
+            for raw in raw_jobs:
+                job = self._parse_job(raw)
+                if not job:
+                    continue
+                if not self._matches_role(job["title"], job["description"], role):
+                    continue
 
-                cards = await self._extract_cards(page)
+                posted = _parse_add_date(raw.get("addDate") or raw.get("dateAdded"))
+                if posted and posted >= cutoff:
+                    fresh.append(job)
+                else:
+                    backfill.append(job)
 
-                for card in cards:
-                    if len(jobs) >= limit:
-                        break
+        results = fresh[:limit]
+        if len(results) < limit:
+            results += backfill[:limit - len(results)]
 
-                    if _is_stale(card.get("posted_raw", "")):
-                        continue
-
-                    if self._matches_role(
-                        card.get("title", ""), card.get("description", ""), role
-                    ):
-                        jobs.append(self._normalise_job(
-                            title=card.get("title", ""),
-                            company=card.get("company", ""),
-                            description_html=card.get("description", ""),
-                            apply_url=card.get("apply_url", ""),
-                            source=self.source_name,
-                            location=card.get("location"),
-                            posted_at=card.get("posted_at"),
-                            external_id=card.get("job_id"),
-                            salary_raw=card.get("salary_raw"),
-                        ))
-
-            finally:
-                await browser.close()
-
-        self._jobs_fetched = len(jobs)
+        self._jobs_fetched = len(results)
         self.logger.info(
             "fetch_complete",
             source=self.source_name,
             role=role,
             limit=limit,
-            total=len(jobs),
+            fresh=len(fresh),
+            backfill_used=max(0, len(results) - len(fresh[:limit])),
+            total=len(results),
         )
-        return jobs
+        return results
 
-    async def _extract_cards(self, page) -> list[dict]:
-        cards = []
+    # ------------------------------------------------------------------
+    # Internal page fetch
+    # ------------------------------------------------------------------
+
+    async def _fetch_page(self, keyword: str, page: int) -> list[dict]:
+        params = {
+            "noOfResults": str(PAGE_SIZE),
+            "keyword": keyword,
+            "pageNo": str(page),
+            "searchType": "adv",
+            "src": "jobsearchDesk",
+        }
+
+        status, body, _ = await self._get(
+            NAUKRI_API_V2,
+            params=params,
+            api_call=True,
+            origin=NAUKRI_ORIGIN,
+            extra_headers=_NAUKRI_HEADERS,
+        )
+
+        if status != 200:
+            raise RuntimeError(f"Naukri v2 returned HTTP {status} on page {page}")
+
         try:
-            elements = await page.query_selector_all("article.jobTuple")
-            for el in elements:
-                try:
-                    title_el = await el.query_selector("a.title")
-                    company_el = await el.query_selector("a.subTitle")
-                    location_el = await el.query_selector(".locWdth")
-                    exp_el = await el.query_selector(".expwdth")
-                    salary_el = await el.query_selector(".salary")
-                    date_el = await el.query_selector(".type span")
-                    desc_el = await el.query_selector(".job-description")
+            data = json.loads(body)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"Naukri v2 JSON parse error page {page}: {e}")
 
-                    title = await title_el.inner_text() if title_el else ""
-                    apply_url = await title_el.get_attribute("href") if title_el else ""
-                    company = await company_el.inner_text() if company_el else ""
-                    location = await location_el.inner_text() if location_el else None
-                    salary_raw = await salary_el.inner_text() if salary_el else None
-                    posted_raw = await date_el.inner_text() if date_el else ""
-                    description = await desc_el.inner_html() if desc_el else ""
+        return data.get("list") or []
 
-                    job_id = _extract_job_id(apply_url)
+    # ------------------------------------------------------------------
+    # Job normalisation
+    # ------------------------------------------------------------------
 
-                    if title and company:
-                        cards.append({
-                            "job_id": job_id,
-                            "title": title.strip(),
-                            "company": company.strip(),
-                            "location": location.strip() if location else None,
-                            "posted_raw": posted_raw.strip(),
-                            "posted_at": _parse_naukri_date(posted_raw),
-                            "apply_url": apply_url or "",
-                            "description": description,
-                            "salary_raw": salary_raw,
-                        })
-                except Exception:
-                    continue
-        except Exception as e:
-            self.logger.warning(
-                "card_extraction_failed",
-                source=self.source_name,
-                error=str(e),
-            )
-        return cards
+    def _parse_job(self, raw: dict) -> Optional[dict]:
+        title = (raw.get("post") or "").strip()
+        company = (raw.get("companyName") or "").strip()
+        if not title or not company:
+            return None
+
+        desc_html = raw.get("jobDesc") or raw.get("tupleDesc") or ""
+        apply_url = raw.get("urlStr") or ""
+        if apply_url and not apply_url.startswith("http"):
+            apply_url = NAUKRI_ORIGIN + apply_url
+
+        location = _extract_location(raw.get("cityfield") or raw.get("city") or "")
+        salary_raw = _extract_salary(raw)
+        external_id = str(raw.get("jobId") or "").strip() or None
+        posted_at = _parse_add_date(raw.get("addDate") or raw.get("dateAdded"))
+
+        return self._normalise_job(
+            title=title,
+            company=company,
+            description_html=desc_html,
+            apply_url=apply_url,
+            source=self.source_name,
+            location=location,
+            posted_at=posted_at.isoformat() if posted_at else None,
+            external_id=external_id,
+            salary_raw=salary_raw,
+        )
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _role_to_slug(role: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", role.lower().strip()).strip("-")
+_LOCATION_NOISE = re.compile(
+    r'(metropolitan|anywhere in|popular|preferred|top|south|north|east|west|india|'
+    r'all areas|\bindia\b|jobseeker)',
+    re.IGNORECASE,
+)
+
+def _extract_location(cityfield: str) -> Optional[str]:
+    """Pull first 1-2 real city names from Naukri's verbose cityfield string."""
+    if not cityfield:
+        return None
+    # Split on common separators, keep tokens that look like city names
+    parts = re.split(r'[,|/]|\s{2,}', cityfield.strip())
+    cities = []
+    for p in parts:
+        p = p.strip(" -\t")
+        if not p or len(p) < 3:
+            continue
+        if _LOCATION_NOISE.search(p):
+            continue
+        # Remove state prefix like "karnataka - bengaluru" → "Bengaluru"
+        if " - " in p:
+            p = p.split(" - ")[-1].strip()
+        if p:
+            cities.append(p.title())
+        if len(cities) == 2:
+            break
+    return ", ".join(cities) or None
 
 
-def _extract_job_id(url: str) -> Optional[str]:
-    match = re.search(r"-(\d+)\.htm", url or "")
-    return match.group(1) if match else None
-
-
-def _parse_naukri_date(raw: str) -> Optional[str]:
-    raw = raw.lower().strip()
-    now = datetime.now(timezone.utc)
-    if not raw or "just now" in raw or "today" in raw:
-        return now.isoformat()
-    match = re.search(r"(\d+)\s*(day|hour)", raw)
-    if match:
-        n, unit = int(match.group(1)), match.group(2)
-        delta = timedelta(days=n) if "day" in unit else timedelta(hours=n)
-        return (now - delta).isoformat()
+def _extract_salary(raw: dict) -> Optional[str]:
+    """Build a readable salary string from Naukri's split min/max fields."""
+    sal_var = raw.get("SALARY_VAR") or ""
+    if sal_var and sal_var not in ("0", "0-0"):
+        return sal_var
+    min_sal = raw.get("minSal") or 0
+    max_sal = raw.get("maxSal") or 0
+    if max_sal and int(max_sal) > 0:
+        return f"{min_sal}-{max_sal} LPA"
     return None
 
 
-def _is_stale(posted_raw: str) -> bool:
-    raw = posted_raw.lower()
-    match = re.search(r"(\d+)\s*day", raw)
-    if match and int(match.group(1)) > (RECENCY_HOURS // 24):
-        return True
-    return "30+" in raw or "month" in raw
+def _parse_add_date(value) -> Optional[datetime]:
+    """
+    Naukri addDate format: '2026-05-07 03:45:07.0'
+    Also handles epoch ms (int) and ISO strings.
+    """
+    if not value:
+        return None
+    # Epoch ms integer (dateAdded field is sometimes 0)
+    try:
+        ts = int(value)
+        if ts > 0:
+            return datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
+    except (ValueError, TypeError):
+        pass
+    # Naukri SQL-style datetime string
+    try:
+        clean = str(value).split(".")[0]  # strip fractional seconds
+        dt = datetime.strptime(clean, "%Y-%m-%d %H:%M:%S")
+        return dt.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        pass
+    # ISO fallback
+    try:
+        dt = datetime.fromisoformat(str(value))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except (ValueError, TypeError):
+        return None
