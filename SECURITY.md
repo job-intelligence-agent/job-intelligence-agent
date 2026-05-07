@@ -13,15 +13,39 @@ patches. Older releases are unsupported.
 
 ## Reporting a vulnerability
 
-**Do not open a public GitHub issue for security vulnerabilities.** Public issues
-are visible to anyone before a fix is available, which puts other operators of JIA
-at risk.
+> **⚠️ Do NOT include exploit details, proof-of-concept code, or reproduction steps
+> in a public issue.** That exposes other operators of JIA before a fix can be
+> released. Read this entire section before reporting.
 
-Instead, please email the project maintainers privately at:
+JIA does not currently expose a private vulnerability-reporting channel through
+GitHub's native feature. Until that changes, the reporting flow is a two-step
+hand-off:
 
-> **security@your-domain.example** *(replace before public release)*
+### Step 1 — Open a stub issue (no exploit details)
 
-Include:
+Open a [new issue](https://github.com/job-intelligence-agent/job-intelligence-agent/issues/new)
+with a generic title and body. **Do NOT include reproduction steps, exploit
+code, or specifics that would let an attacker reproduce the bug.** Just enough
+to indicate that you have a security report:
+
+```
+Title:  Security report — please open a private contact channel
+
+Body:   I have a potential security finding for JIA. Please reply with a
+        private contact method so I can share details responsibly.
+
+        Severity I'd assess: low / medium / high / critical
+        Affected component (high level): backend API / scraper / frontend / data layer
+```
+
+A maintainer should respond within **72 hours** asking how you'd like to share
+the details (the maintainer will offer at least one private channel — typically
+a one-time email address, a Keybase chat, or a GitHub draft security advisory
+once we have one set up).
+
+### Step 2 — Share the details privately
+
+Once a private channel is established, share:
 
 - A clear description of the vulnerability
 - Steps to reproduce (or a proof-of-concept)
@@ -30,9 +54,9 @@ Include:
 - Your assessment of severity and potential impact
 - Whether you've notified anyone else
 
-You should receive an acknowledgement within **72 hours**. We aim to triage,
-investigate, and patch within **14 days** for high-severity issues; longer for
-lower-severity ones. We will keep you updated throughout.
+We aim to acknowledge within **72 hours** of the initial stub issue, triage and
+patch high-severity issues within **14 days**, and lower-severity issues at
+best-effort speed.
 
 ## Disclosure timeline
 
