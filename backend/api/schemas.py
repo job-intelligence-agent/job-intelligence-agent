@@ -37,6 +37,12 @@ class ScanEstimateResponse(BaseModel):
     cap_usd: float
     model: str
     breakdown: dict
+    # Calibration (Improvement 10) — computed from actual vs estimated ratios
+    # of recent completed scans. UI uses these to render a confidence band.
+    calibration_multiplier: float = 1.0
+    calibration_sample_size: int = 0
+    calibration_confidence: str = "low"
+    calibration_note: str = ""
 
 
 class ScanStartRequest(BaseModel):
@@ -67,6 +73,15 @@ class ScanStatusResponse(BaseModel):
     triggered_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
     source_progress: Optional[dict] = None
+    # Cumulative scan metadata (Improvement 3): when set, this scan layered on
+    # top of `base_scan_id`, only fetching jobs newer than its completion.
+    # Frontend uses this to show "Building on your scan from N minutes ago".
+    base_scan_id: Optional[int] = None
+    base_completed_at: Optional[datetime] = None
+    # Per-stage cursors and human-readable operation message (Improvement 4 + 5).
+    nlp_cursor: Optional[int] = None
+    displacement_cursor: Optional[int] = None
+    current_operation: Optional[str] = None
 
 
 class RateLimitStatus(BaseModel):
@@ -120,6 +135,10 @@ class JobCard(BaseModel):
     match_score: Optional[float] = None
     matched_skills: List[str] = []
     missing_skills: List[str] = []
+    is_stale: bool = False
+    first_seen_at: Optional[datetime] = None
+    is_adjacent: bool = False
+    domain_confidence: Optional[float] = None
 
 
 class JobsResponse(BaseModel):
@@ -182,6 +201,9 @@ class SkillDisplacement(BaseModel):
     ai_tasks_pct: float = 50.0
     confidence_low: float = 0.0
     confidence_high: float = 100.0
+    # Reliability of this skill's score (Improvement 7 double-scoring):
+    # 1.0 high, 0.66 medium, 0.33 low. UI shows an indicator when < 1.0.
+    score_confidence: Optional[float] = None
     history: List[dict] = []
     displacement_scored_at: Optional[str] = None
 
@@ -191,9 +213,49 @@ class ClusterUrgency(BaseModel):
     cluster_name: str
     skills: List[str] = []
     urgency_now: float
-    urgency_6m: float
-    urgency_12m: float
-    urgency_24m: float
+    # Future-horizon projections are nullable — we only emit them when we
+    # have enough historical scans (≥3) to fit a real trend. Multiplying
+    # `urgency_now` by 1.1 / 1.2 / 1.35 (the previous behaviour) was
+    # invented data, not a forecast. Leaving these null until real history
+    # is the honest signal.
+    urgency_6m: Optional[float] = None
+    urgency_12m: Optional[float] = None
+    urgency_24m: Optional[float] = None
+
+
+class InterestSignal(BaseModel):
+    """One external-source signal for one skill, weekly buckets."""
+    skill: str
+    source: str           # "hackernews" | "github" | "stackoverflow" | "arxiv" | "reddit" | "packages" | "google_trends"
+    weeks: List[str] = []
+    counts: List[float] = []     # numeric series; varies by source semantics
+    total: int = 0
+    extras: Optional[dict] = None  # source-specific extras (e.g. npm/pypi pkg names)
+
+
+class InterestVsHiringResponse(BaseModel):
+    """Combined response: hiring + external interest signals for top skills."""
+    skills: List[str]
+    hiring_timeline: List[dict] = []     # parallel to skills, weekly hiring counts
+    interest_signals: List[InterestSignal] = []
+    sources_enabled: List[str] = []
+    note: Optional[str] = None
+
+
+class HiringTimelinePoint(BaseModel):
+    """One bucketed weekly frequency for one skill, from real posted_at data."""
+    week: str  # ISO date of Monday (e.g. "2026-04-22")
+    canonical_name: str
+    job_count: int          # absolute jobs mentioning skill in this week
+    frequency_pct: float    # share of all jobs we observed in this week
+
+
+class HiringTimelineResponse(BaseModel):
+    weeks: List[str]                    # sorted ISO week starts
+    skills: List[str]                   # canonical names included
+    points: List[HiringTimelinePoint]   # flat list — frontend reshapes
+    total_observations: int             # total rows considered
+    note: Optional[str] = None          # honest caveat for sparse data
 
 
 class TimelineEvent(BaseModel):

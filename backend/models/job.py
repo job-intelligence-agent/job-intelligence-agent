@@ -26,4 +26,11 @@ class Job(Base):
     is_duplicate = Column(Boolean, default=False)
     is_remote = Column(Boolean, nullable=True)
     is_stale = Column(Boolean, default=False)
+    # When this title+company was first observed across all scans — surfaced
+    # in the UI as "Originally seen N days ago" for repost transparency.
+    first_seen_at = Column(DateTime, nullable=True)
+    # Domain-fit confidence (0.0–1.0) and adjacent-role flag — see
+    # services.domain_classifier.score_job_for_domain.
+    domain_confidence = Column(Float, nullable=True)
+    is_adjacent = Column(Boolean, default=False, nullable=False)
     match_score = Column(Float, nullable=True)

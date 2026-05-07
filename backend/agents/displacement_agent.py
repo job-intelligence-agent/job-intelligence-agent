@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.base_agent import BaseAgent, AgentError, ValidationError
 from services import cache as cache_mod
+from services import checkpoint as cp
 from services.logger import get_logger, timed_operation
 from config import settings
 
@@ -83,6 +84,7 @@ class DisplacementAgent(BaseAgent):
         self,
         skills: list[dict],
         db: AsyncSession,
+        scan_id: Optional[int] = None,
     ) -> list[dict]:
         """
         Score each unique skill in `skills` for AI displacement risk.
@@ -90,19 +92,28 @@ class DisplacementAgent(BaseAgent):
         `skills` is the output of NlpAgent.run() — list of skill frequency records.
         Each record must have 'canonical_name' and optionally 'co_occurrences'.
 
+        When `scan_id` is provided, the agent writes per-skill cursor progress
+        for the SSE feed and a future mid-stage resume.
+
         Returns a list of displacement records, one per skill.
         """
         results: list[dict] = []
+        total = len(skills)
 
-        with timed_operation(self.logger, "displacement", "run", skill_count=len(skills)):
-            for skill_record in skills:
+        with timed_operation(self.logger, "displacement", "run", skill_count=total):
+            for idx, skill_record in enumerate(skills):
                 canonical = skill_record.get("canonical_name", "")
                 if not canonical:
                     continue
 
+                if scan_id is not None:
+                    await cp.set_operation(
+                        db, scan_id,
+                        f"Scoring AI risk for '{canonical}' ({idx + 1}/{total})",
+                    )
+
                 try:
                     scored = await self._score_skill(skill_record, db)
-                    results.append(scored)
                 except (AgentError, ValidationError) as e:
                     self.logger.warning(
                         "skill_score_failed",
@@ -110,7 +121,19 @@ class DisplacementAgent(BaseAgent):
                         error=str(e),
                     )
                     # Neutral fallback — don't block the pipeline
-                    results.append(_neutral_score(canonical))
+                    scored = _neutral_score(canonical)
+                # Preserve co_occurrences for the downstream clustering pass.
+                # _score_skill returns only the scoring output; without this
+                # carry-over, _assign_clusters sees empty co-occurrence lists
+                # and degenerates into 1-skill-per-cluster.
+                scored["co_occurrences"] = skill_record.get("co_occurrences", [])
+                scored["frequency_pct"] = skill_record.get("frequency_pct", 0)
+                results.append(scored)
+
+                if scan_id is not None:
+                    await cp.update_job_cursor(
+                        db, scan_id, "displacement", idx + 1, total=total
+                    )
 
         # Assign cluster_ids after all skills scored (needs full co-occurrence context)
         results = _assign_clusters(results)
@@ -131,14 +154,24 @@ class DisplacementAgent(BaseAgent):
         skill_record: dict,
         db: AsyncSession,
     ) -> dict:
+        """
+        Double-scoring with divergence detection (Improvement 7).
+
+        On cache miss the LLM is called twice with temperature=0.2. The
+        ai_risk_score divergence between the two responses determines
+        confidence:
+          divergence <= 12  → average,  confidence "high"   (1.0)
+          divergence <= 25  → average,  confidence "medium" (0.66)
+          divergence  > 25  → call 3rd LLM, take median, confidence "low" (0.33)
+
+        Cache hits skip double-scoring entirely (already-paid result is reused).
+        """
         canonical = skill_record["canonical_name"]
         co_ctx = _build_cooccurrence_context(skill_record.get("co_occurrences", []))
 
-        # Build cache key from canonical name + co-occurrence context
         cache_input = f"{canonical}:{co_ctx}"
         cache_key = cache_mod.make_cache_key("displacement", cache_input)
 
-        # Cache check
         cached_val = await cache_mod.get(
             db, cache_key,
             model_name=settings.LLM_MODEL,
@@ -146,13 +179,11 @@ class DisplacementAgent(BaseAgent):
             ttl_days=30,
         )
         cache_hit = cached_val is not None
-        cache_age_days = None  # would require storing created_at per entry
 
-        # Preflight — warns on cache hit, hard-stops if canonical missing
         self.preflight("score", {
             "canonical_name": canonical,
             "cache_hit": cache_hit,
-            "cache_age_days": cache_age_days,
+            "cache_age_days": None,
         })
 
         if cache_hit:
@@ -160,47 +191,49 @@ class DisplacementAgent(BaseAgent):
             if isinstance(result, str):
                 result = json.loads(result)
             result["canonical_name"] = canonical
-            # Compute derived fields not stored in cache
             if result.get("urgency_score") is None:
                 result["urgency_score"] = _compute_urgency(result)
             return result
 
-        # LLM call
-        prompt = _USER_PROMPT_TEMPLATE.format(
-            skill=canonical,
-            cooccurrence_context=co_ctx or "none provided",
+        # First two scores — run sequentially so we can short-circuit on agreement.
+        score_a = await self._run_one_score(canonical, co_ctx)
+        score_b = await self._run_one_score(canonical, co_ctx)
+
+        ai_a = score_a.get("ai_risk_score", 50)
+        ai_b = score_b.get("ai_risk_score", 50)
+        divergence = abs(ai_a - ai_b)
+
+        if divergence <= 12:
+            final = _average_scores(score_a, score_b)
+            confidence_label = "high"
+            confidence_score = 1.0
+        elif divergence <= 25:
+            final = _average_scores(score_a, score_b)
+            confidence_label = "medium"
+            confidence_score = 0.66
+        else:
+            score_c = await self._run_one_score(canonical, co_ctx)
+            final = _median_scores(score_a, score_b, score_c)
+            confidence_label = "low"
+            confidence_score = 0.33
+
+        final["canonical_name"] = canonical
+        final["divergence"] = divergence
+        final["confidence_label"] = confidence_label
+        # Numeric confidence persists into the existing Skill.confidence column
+        final["confidence"] = confidence_score
+
+        # Quadrant derived from final (averaged/median) scores
+        final["quadrant"] = _derive_quadrant(
+            final.get("irreplaceability_score", 50),
+            final.get("ai_risk_score", 50),
         )
 
-        raw, tokens_used = await self.llm_call(
-            messages=[
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
-            operation=f"displacement_score:{canonical}",
-            max_tokens=512,
-            temperature=0.2,
-            role="jd_extractor",
-        )
+        self.validate(final)
 
-        parsed = self.parse_json(raw)
-
-        # Normalise trajectory — LLM sometimes returns quadrant names by mistake
-        parsed["trajectory"] = _normalise_trajectory(parsed.get("trajectory", "stable"))
-
-        # Derive quadrant from scores (overrides any LLM-provided quadrant)
-        parsed["canonical_name"] = canonical
-        parsed["quadrant"] = _derive_quadrant(
-            parsed.get("irreplaceability_score", 50),
-            parsed.get("ai_risk_score", 50),
-        )
-
-        # Validate
-        self.validate(parsed)
-
-        # Cache result
         await cache_mod.set(
             db, cache_key,
-            value=parsed,
+            value=final,
             model_name=settings.LLM_MODEL,
             prompt_hash=_PROMPT_HASH,
             ttl_days=30,
@@ -210,21 +243,82 @@ class DisplacementAgent(BaseAgent):
         self.logger.info(
             "skill_scored",
             skill=canonical,
-            quadrant=parsed["quadrant"],
-            irreplaceability=parsed.get("irreplaceability_score"),
-            ai_risk=parsed.get("ai_risk_score"),
-            tokens=tokens_used,
+            quadrant=final["quadrant"],
+            irreplaceability=final.get("irreplaceability_score"),
+            ai_risk=final.get("ai_risk_score"),
+            divergence=divergence,
+            confidence=confidence_label,
         )
 
-        # Compute urgency score (1-10) from displacement metrics
-        parsed["urgency_score"] = _compute_urgency(parsed)
+        final["urgency_score"] = _compute_urgency(final)
+        return final
 
+    async def _run_one_score(self, canonical: str, co_ctx: str) -> dict:
+        """Run a single displacement scoring LLM call and parse + normalise it."""
+        prompt = _USER_PROMPT_TEMPLATE.format(
+            skill=canonical,
+            cooccurrence_context=co_ctx or "none provided",
+        )
+        raw, _tokens = await self.llm_call(
+            messages=[
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            operation=f"displacement_score:{canonical}",
+            max_tokens=512,
+            temperature=0.2,
+            role="jd_extractor",
+        )
+        parsed = self.parse_json(raw)
+        parsed["trajectory"] = _normalise_trajectory(parsed.get("trajectory", "stable"))
         return parsed
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+# Numeric fields combined when merging multiple LLM scoring runs (Improvement 7).
+_SCORE_NUMERIC_FIELDS = (
+    "irreplaceability_score",
+    "ai_risk_score",
+    "half_life_months",
+    "ai_tasks_pct",
+)
+
+
+def _average_scores(a: dict, b: dict) -> dict:
+    """Return a new score dict whose numeric fields are the mean of a and b."""
+    out: dict = {}
+    out.update(a)
+    for field in _SCORE_NUMERIC_FIELDS:
+        va = a.get(field)
+        vb = b.get(field)
+        if va is not None and vb is not None:
+            out[field] = round((va + vb) / 2, 2)
+    # Non-numeric fields: prefer b's bridge_recommendation/trajectory only when
+    # a's are missing; otherwise keep a (already in out).
+    for field in ("bridge_recommendation", "trajectory"):
+        if not out.get(field):
+            out[field] = b.get(field)
+    return out
+
+
+def _median_scores(a: dict, b: dict, c: dict) -> dict:
+    """Return a new score dict whose numeric fields are the median across a, b, c."""
+    out: dict = {}
+    out.update(b)  # start from middle one structurally
+    for field in _SCORE_NUMERIC_FIELDS:
+        vals = [d.get(field) for d in (a, b, c) if d.get(field) is not None]
+        if not vals:
+            continue
+        vals.sort()
+        out[field] = vals[len(vals) // 2]
+    for field in ("bridge_recommendation", "trajectory"):
+        if not out.get(field):
+            out[field] = a.get(field) or c.get(field)
+    return out
+
 
 def _derive_quadrant(irreplaceability: float, ai_risk: float) -> str:
     """

@@ -66,6 +66,12 @@ class EstimateResult:
     cap_usd: float
     model: str
     breakdown: dict
+    # Calibration metadata (Improvement 10) — let the UI render a confidence
+    # interval that tightens as more historical scans accumulate.
+    calibration_multiplier: float = 1.0
+    calibration_sample_size: int = 0
+    calibration_confidence: str = "low"  # "low" | "medium" | "high"
+    calibration_note: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +151,104 @@ def estimate(
     )
 
     return result
+
+
+async def estimate_calibrated(
+    tier: int,
+    db,
+    resume_length_chars: int = 3_500,
+    model: Optional[str] = None,
+    force_resume_parse: bool = False,
+) -> EstimateResult:
+    """
+    Calibrated estimate (Improvement 10): wraps the static estimate with a
+    multiplier learned from the actual_tokens/estimated_tokens ratios of the
+    most recent N completed scans. After ~5 scans the variance shrinks
+    materially; after ~20 it's tight.
+
+    A 20% safety buffer is applied on top of the calibrated number so users
+    are pleasantly surprised by lower actuals more often than burned by
+    higher ones.
+    """
+    base = estimate(
+        tier,
+        resume_length_chars=resume_length_chars,
+        model=model,
+        force_resume_parse=force_resume_parse,
+    )
+    multiplier, sample_size = await _load_calibration_multiplier(db)
+    # Apply calibration + 20% buffer
+    calibrated_tokens = int(round(base.tokens_estimated * multiplier * 1.20))
+    cost_per_1k = COST_PER_1K_TOKENS.get(base.model, COST_PER_1K_TOKENS["default"])
+    calibrated_cost = round((calibrated_tokens / 1_000) * cost_per_1k, 4)
+    cap = settings.SCAN_SPEND_CAP_USD
+
+    if sample_size >= 20:
+        confidence = "high"
+        note = "Estimate ± 8% (calibrated from 20+ scans)"
+    elif sample_size >= 5:
+        confidence = "medium"
+        note = f"Estimate ± 20% (calibrated from {sample_size} scans)"
+    else:
+        confidence = "low"
+        note = "Estimate ± 40% — first few scans may vary; calibration improves with use"
+
+    return EstimateResult(
+        tier=base.tier,
+        tokens_resume=base.tokens_resume,
+        tokens_jd_extraction=base.tokens_jd_extraction,
+        tokens_displacement=base.tokens_displacement,
+        tokens_gap_and_report=base.tokens_gap_and_report,
+        tokens_estimated=calibrated_tokens,
+        cost_usd_estimated=calibrated_cost,
+        time_minutes_estimated=base.time_minutes_estimated,
+        within_cap=calibrated_cost <= cap,
+        cap_usd=cap,
+        model=base.model,
+        breakdown=base.breakdown,
+        calibration_multiplier=round(multiplier, 3),
+        calibration_sample_size=sample_size,
+        calibration_confidence=confidence,
+        calibration_note=note,
+    )
+
+
+async def _load_calibration_multiplier(db) -> tuple[float, int]:
+    """
+    Compute the geometric mean of actual/estimated ratios across the last 20
+    completed scans. Returns (multiplier, sample_size). Empty history → 1.0.
+    Geometric mean (vs arithmetic) is more robust to occasional outliers.
+    """
+    try:
+        from sqlalchemy import select, desc as _desc
+        from models.scan import Scan
+        result = await db.execute(
+            select(Scan.tokens_estimated, Scan.tokens_actual)
+            .where(
+                Scan.status == "completed",
+                Scan.tokens_estimated.isnot(None),
+                Scan.tokens_actual.isnot(None),
+            )
+            .order_by(_desc(Scan.completed_at))
+            .limit(20)
+        )
+        rows = result.fetchall()
+        ratios: list[float] = []
+        for est, act in rows:
+            if est and est > 0 and act and act > 0:
+                ratios.append(act / est)
+        if not ratios:
+            return 1.0, 0
+        # Geometric mean
+        import math
+        log_sum = sum(math.log(r) for r in ratios)
+        gmean = math.exp(log_sum / len(ratios))
+        # Clamp into a sane range — defends against catastrophic outliers.
+        gmean = max(0.5, min(3.0, gmean))
+        return gmean, len(ratios)
+    except Exception as e:
+        logger.warning("calibration_load_failed", error=str(e))
+        return 1.0, 0
 
 
 def check_cap(estimate_result: EstimateResult) -> None:

@@ -16,6 +16,7 @@ import httpx
 from scrapers.stealth.block_detector import inspect as detect_block, backoff_seconds
 from scrapers.stealth.fingerprint_rotator import next_fingerprint, Fingerprint
 from scrapers.stealth.header_forge import forge, forge_api
+from scrapers.stealth.human_pacing import pre_request, honor_retry_after
 from scrapers.stealth.request_pacer import pace
 from services.logger import get_logger
 
@@ -73,6 +74,19 @@ class BaseScraper(ABC):
         if self._fingerprint is None:
             self._rotate_fingerprint()
 
+        # Honor robots.txt + per-domain budget + jitter BEFORE the first
+        # attempt. Subsequent retries skip robots (we already passed it
+        # once) but re-apply budget + jitter to avoid hammering during
+        # backoff loops.
+        allowed = await pre_request(
+            url,
+            jitter_min=100 if api_call else 300,
+            jitter_max=600 if api_call else 1800,
+        )
+        if not allowed:
+            self.logger.info("robots_skip", source=self.source_name, url=url)
+            return 0, "", {}
+
         for attempt in range(1, MAX_RETRIES + 1):
             fp = self._fingerprint
 
@@ -89,6 +103,14 @@ class BaseScraper(ABC):
                     follow_redirects=True,
                 ) as client:
                     resp = await client.get(url, headers=headers, params=params)
+
+                # Honor explicit Retry-After on 429/503 — the most direct
+                # signal a target gives us about how to back off politely.
+                if resp.status_code in (429, 503):
+                    waited = await honor_retry_after(resp)
+                    if waited and attempt < MAX_RETRIES:
+                        self._rotate_fingerprint()
+                        continue
 
                 body = _decode_body(resp)
                 result = detect_block(resp.status_code, body, dict(resp.headers), api_call=api_call)
@@ -188,21 +210,30 @@ class BaseScraper(ABC):
     # ------------------------------------------------------------------
 
     # Role synonym groups — if any term from the query matches a group,
-    # titles containing OTHER terms from that group also match
+    # titles containing OTHER terms from that group also match.
+    # All security sub-disciplines are merged into one group so that any
+    # security anchor token (cyber, infosec, …) expands to the full domain.
     _ROLE_SYNONYM_GROUPS: list[list[str]] = [
-        ["security", "cybersecurity", "cyber", "infosec", "appsec", "devsecops", "soc", "pentest", "red team", "blue team"],
-        # Penetration testing / offensive security cluster
-        ["penetration", "pentester", "pentest", "pen test", "red team", "offensive security",
-         "ethical hacker", "vulnerability researcher", "exploit", "bug bounty"],
+        [
+            # Core security identifiers
+            "security", "cybersecurity", "cyber", "infosec", "appsec", "devsecops",
+            # Offensive / red team
+            "pentest", "pentester", "penetration", "red team", "offensive security",
+            "ethical hacker", "exploit", "bug bounty", "vulnerability",
+            # Defensive / blue team
+            "soc", "blue team", "detection engineer", "threat hunting", "threat hunter",
+            "siem", "xdr", "edr", "soc analyst",
+            # Threat intelligence
+            "threat", "intelligence analyst", "threat analyst", "ioc",
+            # Malware / forensics
+            "malware", "reverse engineering", "forensics", "incident response", "dfir",
+            # GRC
+            "governance", "compliance", "grc", "audit",
+        ],
         ["engineer", "developer", "swe", "software"],
         ["data scientist", "data science", "ml engineer", "machine learning", "ai engineer", "mlops"],
         ["devops", "platform engineer", "sre", "site reliability", "infrastructure"],
         ["cloud", "aws", "gcp", "azure", "cloud engineer", "cloud architect"],
-        ["analyst", "researcher", "threat analyst", "intelligence analyst"],
-        # Additional security specialisms
-        ["threat hunting", "threat hunter", "detection engineer", "siem", "xdr", "edr", "soc analyst"],
-        ["malware", "reverse engineering", "forensics", "incident response", "dfir"],
-        ["governance", "compliance", "risk", "grc", "audit", "policy"],
     ]
 
     # Non-technical title signals — jobs with these title tokens are excluded
@@ -223,11 +254,23 @@ class BaseScraper(ABC):
         "business development", "partner manager",
         "solutions architect",  # pre-sales, not IC engineering
         "fp&a", "financial planning", "financial analyst",
+        "structures analyst", "business analyst", "operations analyst",
+        "data analyst",  # distinguish from data scientist/ML roles
         "qa intern", "intern",
         "avp,", "avp ", "vp,", "vp ", "svp", "evp",  # executive / sales VP titles
         "associate account", "account executive",
         "director, product", "director of product",
         "project manager",
+    ])
+
+    # Tokens that are too broad to anchor a domain match on their own.
+    # A title hit on ONLY these tokens is treated as weak — the role must also
+    # contain a domain-specific anchor that appears in the title (or synonym
+    # group), otherwise we fall through to the description check.
+    _GENERIC_ROLE_TOKENS: frozenset[str] = frozenset([
+        "analyst", "researcher", "engineer", "developer", "manager",
+        "specialist", "consultant", "associate", "lead", "senior",
+        "junior", "staff", "principal", "architect",
     ])
 
     @staticmethod
@@ -236,36 +279,56 @@ class BaseScraper(ABC):
         True if the job is relevant to the role query.
         Match logic:
           1. Empty role → always matches
-          2. Any role token in job title → match
-          3. Role token belongs to a synonym group and title contains a synonym → match
-          4. 2+ role tokens in description → match (blocked if title is non-technical)
+          2. Non-technical title → always False (checked first)
+          3. Role has domain-anchor tokens: title must contain an anchor or synonym
+          4. Role is all-generic tokens: any title word match is sufficient
+          5. Fallback: 2+ role tokens in description
         """
         if not role:
             return True
-        role_tokens = [t.lower() for t in role.split() if len(t) > 2]
+        # Normalize compound terms before tokenizing so "cyber security" →
+        # "cybersecurity" (one token), not two independent tokens.
+        try:
+            from scrapers.role_normalizer import tokenize_role
+            role_tokens = tokenize_role(role)
+        except ImportError:
+            role_tokens = [t.lower() for t in role.split() if len(t) > 2]
         if not role_tokens:
             return True
         title_lower = title.lower()
+
+        # Reject non-technical titles before any positive match logic
+        if any(nt in title_lower for nt in BaseScraper._NON_TECHNICAL_TITLE_TOKENS):
+            return False
 
         def _word_match(needle: str, haystack: str) -> bool:
             """True if needle appears as a whole word (or phrase) in haystack."""
             return bool(re.search(r'(?<!\w)' + re.escape(needle) + r'(?!\w)', haystack))
 
-        # Direct title match — whole-word only to avoid "soc" matching "associate"
-        if any(_word_match(token, title_lower) for token in role_tokens):
-            return True
+        # Split into domain-specific anchors vs generic position words
+        anchor_tokens = [t for t in role_tokens if t not in BaseScraper._GENERIC_ROLE_TOKENS]
+        generic_tokens = [t for t in role_tokens if t in BaseScraper._GENERIC_ROLE_TOKENS]
 
-        # Synonym group expansion — e.g. "cyber" query also matches "security" in title
-        for group in BaseScraper._ROLE_SYNONYM_GROUPS:
-            if any(token in group for token in role_tokens):
-                if any(_word_match(synonym, title_lower) for synonym in group):
-                    return True
+        if anchor_tokens:
+            # Role has domain anchors — require at least one anchor in title
+            if any(_word_match(t, title_lower) for t in anchor_tokens):
+                return True
+            # Synonym expansion driven only by anchor tokens
+            for group in BaseScraper._ROLE_SYNONYM_GROUPS:
+                if any(t in group for t in anchor_tokens):
+                    if any(_word_match(syn, title_lower) for syn in group):
+                        return True
+        else:
+            # Role is entirely generic tokens (e.g. "Senior Engineer") —
+            # any title word match is acceptable
+            if any(_word_match(t, title_lower) for t in generic_tokens):
+                return True
+            for group in BaseScraper._ROLE_SYNONYM_GROUPS:
+                if any(t in group for t in generic_tokens):
+                    if any(_word_match(syn, title_lower) for syn in group):
+                        return True
 
-        # Description match — require 2+ distinct keywords
-        # Skip if title is clearly non-technical (sales, marketing, legal, etc.)
-        if any(nt in title_lower for nt in BaseScraper._NON_TECHNICAL_TITLE_TOKENS):
-            return False
-
+        # Description fallback — require 2+ role tokens anywhere in description
         desc_lower = description.lower()
         matched_in_desc = sum(1 for token in role_tokens if token in desc_lower)
         return matched_in_desc >= 2

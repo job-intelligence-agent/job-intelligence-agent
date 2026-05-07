@@ -1,0 +1,51 @@
+{
+  "_doc": "Lever postings API slugs, organized by professional domain. The Lever public API (api.lever.co/v0/postings) does NOT expose a global cross-company search endpoint — it requires a per-company slug. We maintain a curated catalog organized by domain so a scan only fans out to companies relevant to the user's domain. Slugs are the company identifier from jobs.lever.co/<slug>.",
+  "by_domain": {
+    "cybersecurity": {
+      "Palantir": "palantir",
+      "Saviynt": "saviynt",
+      "JumpCloud": "jumpcloud"
+    },
+    "software_engineering": {
+      "Spotify": "spotify",
+      "Atlassian": "atlassian",
+      "Plaid": "plaid",
+      "Netflix": "netflix",
+      "Mistral AI": "mistral",
+      "100ms": "100ms",
+      "Plivo": "plivo",
+      "LogRocket": "logrocket",
+      "Cloudinary": "cloudinary"
+    },
+    "data_science": {
+      "Mistral AI": "mistral",
+      "Spotify": "spotify"
+    },
+    "devops": {
+      "Scaleway": "scaleway",
+      "Neon": "neon"
+    },
+    "data_engineering": {
+      "Neon": "neon",
+      "Scaleway": "scaleway"
+    },
+    "finance": {
+      "Plaid": "plaid",
+      "Alloy": "alloy",
+      "Binance": "binance"
+    },
+    "general": {
+      "Spotify": "spotify",
+      "Atlassian": "atlassian",
+      "Netflix": "netflix",
+      "Plaid": "plaid",
+      "Palantir": "palantir",
+      "Saviynt": "saviynt",
+      "JumpCloud": "jumpcloud",
+      "Mistral AI": "mistral",
+      "Cloudinary": "cloudinary",
+      "LogRocket": "logrocket"
+    }
+  },
+  "user_custom": {}
+}

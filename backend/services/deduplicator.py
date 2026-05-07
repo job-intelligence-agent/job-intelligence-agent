@@ -23,6 +23,10 @@ from services.logger import get_logger
 logger = get_logger("deduplicator")
 
 CROSS_SOURCE_WINDOW_HOURS = 72
+# Stale-job thresholds. If a (company, title) combination was first observed
+# in an older scan, the current listing may be a refreshed/reposted role.
+STALE_HIGH_CONF_DAYS = 7    # same description_hash older than 7 days → high-confidence stale
+STALE_LOW_CONF_DAYS = 30    # same identity older than 30 days, different description → low-confidence stale
 
 
 # ---------------------------------------------------------------------------
@@ -148,14 +152,108 @@ async def deduplicate_batch(
         job["description_hash"] = eh
         unique.append(job)
 
+    # Stale-flag pass: for jobs that survived dedup, check whether the
+    # (company, title) combination has been seen before in OLDER scans.
+    # If yes, this listing may be a repost — keep it but flag is_stale.
+    await _flag_stale_repostings(db, unique)
+
+    stale_count = sum(1 for j in unique if j.get("is_stale"))
     logger.info(
         "dedup_complete",
         scan_id=scan_id,
         input_count=len(jobs),
         unique_count=len(unique),
         duplicates_removed=dup_count,
+        stale_flagged=stale_count,
     )
     return unique
+
+
+async def _flag_stale_repostings(
+    db: AsyncSession, jobs: list[dict]
+) -> None:
+    """
+    For each job in `jobs` (already deduped within this batch), check whether
+    a job with the same (company, title) was first observed >7 days ago.
+    If yes, set is_stale=True and first_seen_at on the job dict (in-place).
+
+    High-confidence stale: same description_hash older than 7 days.
+    Low-confidence stale: same identity older than 30 days, different description.
+    """
+    if not jobs:
+        return
+    now = datetime.now(timezone.utc)
+    high_cutoff = now - timedelta(days=STALE_HIGH_CONF_DAYS)
+    low_cutoff = now - timedelta(days=STALE_LOW_CONF_DAYS)
+
+    target_identities = {identity_hash(j["company"], j["title"]) for j in jobs}
+    if not target_identities:
+        return
+
+    # Pull every prior occurrence of these identities, oldest-first, capped at
+    # a reasonable window (anything older than the LOW threshold doesn't help
+    # — we only care whether there exists *any* sighting older than the cutoff).
+    result = await db.execute(
+        select(
+            Job.company,
+            Job.title,
+            Job.description_hash,
+            Job.scraped_at,
+            Job.first_seen_at,
+        ).where(Job.scraped_at >= low_cutoff - timedelta(days=365))
+    )
+    rows = result.fetchall()
+
+    # identity_hash → list[(scraped_at, description_hash, first_seen_at)]
+    history: dict[str, list[tuple]] = {}
+    for company, title, desc_hash, scraped_at, first_seen in rows:
+        ih = identity_hash(company, title)
+        if ih not in target_identities:
+            continue
+        history.setdefault(ih, []).append((scraped_at, desc_hash, first_seen))
+
+    for job in jobs:
+        ih = identity_hash(job["company"], job["title"])
+        sightings = history.get(ih, [])
+        if not sightings:
+            continue
+
+        # Determine first_seen across all prior sightings
+        first_seen_candidates = [
+            fs or sa for sa, _, fs in sightings if (fs or sa) is not None
+        ]
+        if not first_seen_candidates:
+            continue
+        earliest = min(first_seen_candidates)
+        if earliest.tzinfo is None:
+            earliest = earliest.replace(tzinfo=timezone.utc)
+
+        current_desc_hash = job.get("description_hash")
+        # High-confidence: identical description seen >7 days ago
+        same_desc_old = any(
+            (dh == current_desc_hash) and ((sa or fs) is not None) and
+            (((sa.replace(tzinfo=timezone.utc) if sa.tzinfo is None else sa)
+              if sa else fs) <= high_cutoff)
+            for sa, dh, fs in sightings
+        )
+        # Low-confidence: any sighting >30 days ago with a different description
+        diff_desc_very_old = any(
+            (dh != current_desc_hash) and ((sa or fs) is not None) and
+            (((sa.replace(tzinfo=timezone.utc) if sa.tzinfo is None else sa)
+              if sa else fs) <= low_cutoff)
+            for sa, dh, fs in sightings
+        )
+
+        if same_desc_old or diff_desc_very_old:
+            job["is_stale"] = True
+            job["first_seen_at"] = earliest.isoformat()
+            logger.debug(
+                "stale_flagged",
+                company=job["company"],
+                title=job["title"],
+                first_seen=earliest.isoformat(),
+                reason="same_desc_7d" if same_desc_old else "diff_desc_30d",
+            )
 
 
 # ---------------------------------------------------------------------------

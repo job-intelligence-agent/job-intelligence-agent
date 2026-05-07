@@ -1,17 +1,19 @@
+import asyncio
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from database import get_db
+from database import AsyncSessionLocal, get_db
 from models.scan import Scan
 from api.schemas import (
     ScanEstimateResponse, ScanStartRequest, ScanStartResponse,
     ScanStatusResponse, RateLimitStatus,
 )
 from api.middleware.rate_limiter import scan_started, scan_finished, get_scan_status
-from services.token_estimator import estimate
+from services.token_estimator import estimate, estimate_calibrated
 from services.checkpoint import init_scan, load as load_scan
 from services.logger import get_logger
 
@@ -24,9 +26,16 @@ router = APIRouter()
 # ---------------------------------------------------------------------------
 
 @router.get("/estimate", response_model=ScanEstimateResponse)
-async def get_estimate(tier: int = 50):
-    """Pre-flight cost and time estimate for a given tier."""
-    return estimate(tier)
+async def get_estimate(
+    tier: int = 50,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Pre-flight cost and time estimate for a given tier.
+    Calibrated against the last 20 completed scans so the figure tightens
+    as historical data accumulates.
+    """
+    return await estimate_calibrated(tier, db)
 
 
 @router.get("/status", response_model=RateLimitStatus)
@@ -55,6 +64,19 @@ async def start_scan(
     if req.tier < 1:
         raise HTTPException(status_code=400, detail="tier must be >= 1")
 
+    # Persist the cost/token estimate at scan-start so the calibration loop
+    # has something to compare against post-completion. Without these fields
+    # populated, _load_calibration_multiplier() filters out every historical
+    # scan and the multiplier stays stuck at 1.0 forever.
+    try:
+        est = await estimate_calibrated(req.tier, db)
+        tokens_estimated = est.tokens_estimated
+        cost_usd_estimated = est.cost_usd_estimated
+    except Exception as e:
+        logger.warning("estimate_at_start_failed", error=str(e))
+        tokens_estimated = None
+        cost_usd_estimated = None
+
     # Create scan record
     scan = Scan(
         tier=req.tier,
@@ -62,6 +84,8 @@ async def start_scan(
         role_target_source=req.role_target_source or "current_background",
         sources_json=json.dumps(req.sources),
         status="pending",
+        tokens_estimated=tokens_estimated,
+        cost_usd_estimated=cost_usd_estimated,
     )
     db.add(scan)
     await db.commit()
@@ -102,6 +126,12 @@ async def get_status(
         except Exception:
             pass
 
+    base_completed_at = None
+    if getattr(scan, "base_scan_id", None):
+        base = await db.get(Scan, scan.base_scan_id)
+        if base:
+            base_completed_at = base.completed_at
+
     return ScanStatusResponse(
         scan_id=scan.id,
         status=scan.status,
@@ -112,6 +142,88 @@ async def get_status(
         triggered_at=scan.triggered_at,
         completed_at=scan.completed_at,
         source_progress=source_progress,
+        base_scan_id=getattr(scan, "base_scan_id", None),
+        base_completed_at=base_completed_at,
+        nlp_cursor=getattr(scan, "nlp_cursor", None),
+        displacement_cursor=getattr(scan, "displacement_cursor", None),
+        current_operation=getattr(scan, "current_operation", None),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Server-Sent Events stream — replaces polling /status every 2 seconds.
+# Emits a JSON payload every second so the frontend sees live progress
+# (operation message, NLP cursor, displacement cursor) instead of a
+# frozen percentage during the long stages.
+# ---------------------------------------------------------------------------
+
+@router.get("/{scan_id}/stream")
+async def scan_progress_stream(scan_id: int):
+    """
+    Server-Sent Events stream of scan status. Frontend opens an EventSource
+    against this URL; messages arrive whenever the pipeline writes new
+    progress. Stream closes on completion / failure / cancellation.
+    """
+    async def event_generator():
+        last_payload = None
+        while True:
+            try:
+                async with AsyncSessionLocal() as session:
+                    scan = await session.get(Scan, scan_id)
+                    if scan is None:
+                        yield 'event: error\ndata: {"error":"scan not found"}\n\n'
+                        return
+
+                    base_completed_at = None
+                    if getattr(scan, "base_scan_id", None):
+                        base = await session.get(Scan, scan.base_scan_id)
+                        if base and base.completed_at:
+                            base_completed_at = base.completed_at.isoformat()
+
+                    progress = None
+                    if scan.source_progress_json:
+                        try:
+                            progress = json.loads(scan.source_progress_json)
+                        except Exception:
+                            progress = None
+
+                    payload = {
+                        "scan_id": scan.id,
+                        "status": scan.status,
+                        "cursor": scan.cursor or 0,
+                        "total_jobs_processed": scan.total_jobs_processed or 0,
+                        "tokens_actual": scan.tokens_actual,
+                        "cost_usd_actual": scan.cost_usd_actual,
+                        "current_operation": getattr(scan, "current_operation", None),
+                        "nlp_cursor": getattr(scan, "nlp_cursor", None),
+                        "displacement_cursor": getattr(scan, "displacement_cursor", None),
+                        "base_scan_id": getattr(scan, "base_scan_id", None),
+                        "base_completed_at": base_completed_at,
+                        "source_progress": progress,
+                    }
+
+                    # Only emit when something actually changed — keeps the
+                    # stream quiet during cache-hit-heavy stages.
+                    if payload != last_payload:
+                        yield f"data: {json.dumps(payload, default=str)}\n\n"
+                        last_payload = payload
+
+                    if scan.status in ("completed", "failed", "cancelled"):
+                        return
+            except Exception as e:
+                yield f'event: error\ndata: {{"error":{json.dumps(str(e))}}}\n\n'
+                return
+
+            await asyncio.sleep(1)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",  # disable nginx buffering if proxied
+        },
     )
 
 

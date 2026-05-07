@@ -50,8 +50,13 @@ async def init_scan(
     if not scan:
         raise ValueError(f"Scan {scan_id} not found")
 
+    # Per-source `total` is the actual cap each source will fetch, not the
+    # global tier. The dispatcher uses `max(5, tier // len(sources))` so we
+    # mirror that here. Previously we wrote `total=tier` which made the UI
+    # claim each of 8 sources would fetch 100 jobs (8x reality).
+    per_source_cap = max(5, tier // max(1, len(sources)))
     source_progress = {
-        source: {"done": 0, "total": tier, "status": "pending"}
+        source: {"done": 0, "total": per_source_cap, "status": "pending"}
         for source in sources
     }
 
@@ -138,6 +143,69 @@ async def set_stage(db: AsyncSession, scan_id: int, stage: str) -> None:
     await db.commit()
 
 
+_STAGE_TO_CURSOR_COL = {
+    "nlp": "nlp_cursor",
+    "displacement": "displacement_cursor",
+}
+
+
+async def update_job_cursor(
+    db: AsyncSession,
+    scan_id: int,
+    stage: str,
+    cursor: int,
+    total: Optional[int] = None,
+) -> None:
+    """
+    Write the per-stage progress cursor (index of last completed item).
+    `stage` ∈ {"nlp", "displacement"}.
+    Total (when supplied) is appended to source_progress_json so SSE can
+    render exact "47/100" progress strings.
+    Failures are logged but never raised — checkpointing must not break the
+    pipeline.
+    """
+    col = _STAGE_TO_CURSOR_COL.get(stage)
+    if not col:
+        return
+    try:
+        scan = await db.get(Scan, scan_id)
+        if not scan:
+            return
+        setattr(scan, col, cursor)
+        if total is not None:
+            progress = _load_source_progress(scan)
+            progress.setdefault("stage_progress", {})[stage] = {
+                "cursor": cursor,
+                "total": total,
+            }
+            scan.source_progress_json = _dump_source_progress(progress)
+        await db.commit()
+    except Exception as e:
+        logger.warning(
+            "cursor_update_failed",
+            scan_id=scan_id,
+            stage=stage,
+            cursor=cursor,
+            error=str(e),
+        )
+
+
+async def set_operation(db: AsyncSession, scan_id: int, operation: str) -> None:
+    """
+    Write a human-readable description of the current operation. Used by SSE
+    so the user sees text like "Scoring AI risk for 'threat modeling'..."
+    instead of a frozen progress bar.
+    """
+    try:
+        scan = await db.get(Scan, scan_id)
+        if not scan:
+            return
+        scan.current_operation = (operation or "")[:512]
+        await db.commit()
+    except Exception as e:
+        logger.warning("operation_update_failed", scan_id=scan_id, error=str(e))
+
+
 async def complete(db: AsyncSession, scan_id: int, tokens_actual: int, cost_usd: float) -> None:
     """Mark scan as completed with final token/cost actuals."""
     scan = await db.get(Scan, scan_id)
@@ -147,6 +215,9 @@ async def complete(db: AsyncSession, scan_id: int, tokens_actual: int, cost_usd:
     scan.completed_at = datetime.datetime.utcnow()
     scan.tokens_actual = tokens_actual
     scan.cost_usd_actual = cost_usd
+    # Clear in-flight operation message — the scan is done, "Assembling
+    # report..." would be misleading on a completed scan.
+    scan.current_operation = "Scan complete"
     # Update stage to "completed" so live progress bar shows 100%
     progress = _load_source_progress(scan)
     progress["current_stage"] = "completed"

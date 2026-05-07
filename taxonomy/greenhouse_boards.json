@@ -1,0 +1,96 @@
+{
+  "_doc": "Greenhouse Job Board API tokens, organized by professional domain. The Greenhouse public API (boards-api.greenhouse.io) does NOT expose a global cross-company search endpoint — it requires a per-company board token. To approximate dynamic discovery, we maintain a curated catalog organized by domain so a scan only fans out to companies relevant to the user's domain. Add new tokens by appending to the appropriate domain bucket. Tokens are the slug from boards.greenhouse.io/<token>.",
+  "by_domain": {
+    "cybersecurity": {
+      "Recorded Future": "recordedfuture",
+      "Huntress": "huntress",
+      "Axonius": "axonius",
+      "Dragos": "dragos",
+      "Bugcrowd": "bugcrowd",
+      "Veracode": "veracode",
+      "Orca Security": "orcasecurity",
+      "Tanium": "tanium",
+      "BeyondTrust": "beyondtrust",
+      "Netskope": "netskope",
+      "Cybereason": "cybereason",
+      "Cymulate": "cymulate",
+      "Cloudflare": "cloudflare",
+      "Okta": "okta",
+      "Zscaler": "zscaler",
+      "Abnormal Security": "abnormalsecurity",
+      "Rubrik": "rubrik",
+      "Elastic": "elastic"
+    },
+    "software_engineering": {
+      "Stripe": "stripe",
+      "GitLab": "gitlab",
+      "Datadog": "datadog",
+      "Databricks": "databricks",
+      "Airbnb": "airbnb",
+      "Pinterest": "pinterest",
+      "Reddit": "reddit",
+      "DoorDash": "doordash",
+      "Instacart": "instacart",
+      "Robinhood": "robinhood",
+      "Asana": "asana",
+      "Discord": "discord",
+      "Figma": "figma",
+      "Notion": "notiontxn",
+      "OpenAI": "openai",
+      "Anthropic": "anthropic",
+      "HashiCorp": "hashicorp",
+      "Cockroach Labs": "cockroachlabs"
+    },
+    "data_science": {
+      "Databricks": "databricks",
+      "OpenAI": "openai",
+      "Anthropic": "anthropic",
+      "Hugging Face": "huggingface",
+      "Scale AI": "scaleai",
+      "Snorkel AI": "snorkelai",
+      "Weights & Biases": "weightsbiases",
+      "Domino Data Lab": "dominodatalab"
+    },
+    "devops": {
+      "GitLab": "gitlab",
+      "HashiCorp": "hashicorp",
+      "Datadog": "datadog",
+      "Elastic": "elastic",
+      "Cloudflare": "cloudflare",
+      "Confluent": "confluent",
+      "PagerDuty": "pagerduty"
+    },
+    "data_engineering": {
+      "Databricks": "databricks",
+      "Confluent": "confluent",
+      "dbt Labs": "dbtlabs",
+      "Snowflake": "snowflake",
+      "Fivetran": "fivetran",
+      "Starburst": "starburstdata"
+    },
+    "finance": {
+      "Stripe": "stripe",
+      "Robinhood": "robinhood",
+      "Plaid": "plaid",
+      "Brex": "brex",
+      "Ramp": "ramp",
+      "Affirm": "affirm",
+      "Marqeta": "marqeta"
+    },
+    "general": {
+      "Stripe": "stripe",
+      "Cloudflare": "cloudflare",
+      "GitLab": "gitlab",
+      "Datadog": "datadog",
+      "Databricks": "databricks",
+      "Okta": "okta",
+      "Elastic": "elastic",
+      "Airbnb": "airbnb",
+      "Pinterest": "pinterest",
+      "Reddit": "reddit",
+      "Figma": "figma",
+      "Asana": "asana"
+    }
+  },
+  "user_custom": {}
+}

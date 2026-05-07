@@ -14,7 +14,8 @@ import re
 from pathlib import Path
 from typing import Optional
 
-_TAXONOMY_PATH = Path(__file__).parent.parent.parent / "taxonomy" / "skills.json"
+from scrapers.board_catalog import find_taxonomy_dir as _find_tax_dir
+_TAXONOMY_PATH = _find_tax_dir() / "skills.json"
 _taxonomy: Optional[dict] = None
 
 # Salary patterns ordered from most-specific to least-specific

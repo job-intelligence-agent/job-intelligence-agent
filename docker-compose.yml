@@ -1,5 +1,15 @@
-version: "3.9"
-
+# JIA — Job Intelligence Agent
+#
+# Default config: Compose's project network with port mapping. Works on every
+# Docker setup (Docker Desktop on Mac/Windows/WSL2, native Linux, CI).
+#
+# For maximum scraping stealth on a production Linux server, switch the
+# `backend` and `celery` services to `network_mode: host` (and remove their
+# `ports:` block). That's intentionally NOT the default — `network_mode: host`
+# is broken on Docker Desktop because containers run in the Docker VM, not on
+# your machine, so localhost reachability is lost. On bare Linux, host mode
+# gives the scraper the host's TCP/TLS fingerprint, which helps against
+# Cloudflare bot detection. See docs/PRODUCTION.md for the swap.
 services:
   backend:
     build:
@@ -11,6 +21,9 @@ services:
       - ./backend:/app
       - ./taxonomy:/app/taxonomy
       - jia_data:/app/data
+    environment:
+      - JIA_NETWORK_MODE=bridge
+      - REDIS_URL=redis://redis:6379/0
     env_file:
       - .env
     depends_on:
@@ -49,6 +62,9 @@ services:
       - ./backend:/app
       - ./taxonomy:/app/taxonomy
       - jia_data:/app/data
+    environment:
+      - JIA_NETWORK_MODE=bridge
+      - REDIS_URL=redis://redis:6379/0
     env_file:
       - .env
     depends_on:

@@ -36,7 +36,9 @@ from models.scan import Scan
 from models.skill import Skill, SkillHistory
 from services import checkpoint as cp
 from services.deduplicator import deduplicate_batch
+from services.domain_classifier import classify_domain, score_job_for_domain
 from services.normalizer import normalise_job
+from services.skill_observations import record_observations
 from services.logger import get_logger, timed_operation
 
 logger = get_logger("orchestrator")
@@ -111,19 +113,100 @@ class Orchestrator(BaseAgent):
                 if effective_role:
                     logger.info("role_inferred_from_resume", scan_id=scan_id, role=effective_role)
 
+            # Classify user's professional domain from resume profile.
+            # Used downstream to filter domain-mismatched jobs (e.g. finance
+            # jobs for a cybersecurity professional, or vice versa).
+            user_domain, domain_confidence = ("general", 0.0)
+            if resume_profile:
+                user_domain, domain_confidence = classify_domain(
+                    skills=resume_profile.get("skills", []),
+                    title=resume_profile.get("title", ""),
+                )
+                logger.info(
+                    "domain_classified",
+                    scan_id=scan_id,
+                    domain=user_domain,
+                    confidence=round(domain_confidence, 2),
+                )
+
+            # Step 2.5: Detect cumulative base scan (same role, completed within 24h).
+            # If found, link the new scan to the base via base_scan_id — the
+            # results endpoint unions both scans so the user sees a combined
+            # dataset, and the existing exact-hash deduplicator will naturally
+            # skip any job already present in the base scan.
+            base_scan = await _find_recent_completed_scan_for_role(
+                db, effective_role, current_scan_id=scan_id, hours=24
+            )
+            if base_scan is not None:
+                current = await db.get(Scan, scan_id)
+                if current:
+                    current.base_scan_id = base_scan.id
+                    await db.commit()
+                logger.info(
+                    "cumulative_mode_engaged",
+                    scan_id=scan_id,
+                    base_scan_id=base_scan.id,
+                )
+
             # Step 3: Scrape
             await cp.set_stage(db, scan_id, "scraping")
+            await cp.set_operation(
+                db, scan_id,
+                f"Searching {len(sources)} source(s) for {effective_role or 'all roles'}...",
+            )
             logger.info("pipeline_stage", stage="scrape", scan_id=scan_id)
             scrape_agent = ScrapeAgent()
             raw_jobs = await scrape_agent.run(
                 sources=sources,
                 tier=tier,
                 role_target=effective_role,
+                user_domain=user_domain if domain_confidence >= 0.3 else None,
+                db=db,
+                scan_id=scan_id,
+                # Cumulative scans must oversample: ~70% of raw jobs will
+                # exact-hash-dedupe against the base scan and disappear.
+                cumulative_mode=base_scan is not None,
             )
             logger.info("scrape_done", scan_id=scan_id, raw_count=len(raw_jobs))
 
+            # Step 3b: Domain coherence filter — confidence-scored.
+            # High-confidence matches go through cleanly; mid-confidence get
+            # flagged is_adjacent so the UI can badge them; low-confidence are
+            # dropped entirely. This avoids over-filtering hybrid roles like
+            # Trust & Safety Engineer (security-adjacent) for a security user.
+            if user_domain != "general" and domain_confidence >= 0.3:
+                before = len(raw_jobs)
+                kept: list[dict] = []
+                adjacent_count = 0
+                for j in raw_jobs:
+                    score = score_job_for_domain(
+                        job_description=j.get("description", ""),
+                        job_title=j.get("title", ""),
+                        user_domain=user_domain,
+                        user_confidence=domain_confidence,
+                    )
+                    if not score["matches"]:
+                        continue
+                    j["domain_confidence"] = score["confidence"]
+                    j["is_adjacent"] = score["is_adjacent"]
+                    if score["is_adjacent"]:
+                        adjacent_count += 1
+                    kept.append(j)
+                raw_jobs = kept
+                logger.info(
+                    "domain_filter_applied",
+                    scan_id=scan_id,
+                    domain=user_domain,
+                    removed=before - len(raw_jobs),
+                    remaining=len(raw_jobs),
+                    adjacent=adjacent_count,
+                )
+
             # Step 4: Dedup + Normalise + DB insert
             await cp.set_stage(db, scan_id, "processing")
+            await cp.set_operation(
+                db, scan_id, f"Deduplicating {len(raw_jobs)} jobs..."
+            )
             logger.info("pipeline_stage", stage="dedup_normalise", scan_id=scan_id)
             unique_jobs = await deduplicate_batch(db, raw_jobs, scan_id)
             for job in unique_jobs:
@@ -146,8 +229,34 @@ class Orchestrator(BaseAgent):
                 jobs=unique_jobs,
                 scan_id=scan_id,
                 use_llm_fallback=False,  # LLM fallback off — taxonomy-only for speed
+                db=db,
             )
             logger.info("nlp_done", scan_id=scan_id, unique_skills=len(skill_frequencies))
+
+            # Step 5b: Persist per-job skill observations for the hiring
+            # timeline. Each row records (skill, job's posted_at week) so
+            # /history/hiring-timeline can compute real weekly frequencies
+            # across all accumulated scans — no more fake "8w ago" axes.
+            try:
+                # Invert skill_frequencies → per-job-index list of canonical names
+                per_job_skills: list[set[str]] = [set() for _ in unique_jobs]
+                for sf in skill_frequencies:
+                    canon = sf.get("canonical_name")
+                    if not canon:
+                        continue
+                    for idx in sf.get("job_indices", []):
+                        if 0 <= idx < len(per_job_skills):
+                            per_job_skills[idx].add(canon)
+                obs_count = await record_observations(
+                    db, scan_id, unique_jobs, per_job_skills
+                )
+                logger.info(
+                    "observations_written", scan_id=scan_id, count=obs_count
+                )
+            except Exception as e:
+                logger.warning(
+                    "observation_write_skipped", scan_id=scan_id, error=str(e)
+                )
 
             # Step 6: Write Skill rows
             skill_rows = await _insert_skills(db, scan_id, skill_frequencies)
@@ -160,6 +269,7 @@ class Orchestrator(BaseAgent):
             displacement_scores = await displacement_agent.run(
                 skills=skill_frequencies,
                 db=db,
+                scan_id=scan_id,
             )
             logger.info("displacement_done", scan_id=scan_id, scored=len(displacement_scores))
 
@@ -177,6 +287,7 @@ class Orchestrator(BaseAgent):
             gap_result: Optional[dict] = None
             if resume_profile and skill_frequencies:
                 await cp.set_stage(db, scan_id, "gap_analysis")
+                await cp.set_operation(db, scan_id, "Building your skill gap analysis...")
                 logger.info("pipeline_stage", stage="gap", scan_id=scan_id)
                 gap_agent = GapAgent()
                 gap_result = await gap_agent.run(
@@ -188,6 +299,7 @@ class Orchestrator(BaseAgent):
 
             # Step 10: Report assembly + store drift score in source_progress_json
             await cp.set_stage(db, scan_id, "building_report")
+            await cp.set_operation(db, scan_id, "Assembling your scan report...")
             logger.info("pipeline_stage", stage="report", scan_id=scan_id)
             report_agent = ReportAgent()
             report = await report_agent.run(
@@ -223,6 +335,58 @@ class Orchestrator(BaseAgent):
 # ---------------------------------------------------------------------------
 # DB helpers
 # ---------------------------------------------------------------------------
+
+async def _find_recent_completed_scan_for_role(
+    db: AsyncSession,
+    role_target: str,
+    current_scan_id: int,
+    hours: int = 24,
+) -> Optional[Scan]:
+    """
+    Return the most recent COMPLETED scan for the same role within `hours`.
+    Used as the cumulative-mode base scan. Returns None when no recent scan
+    exists or role_target is empty (broad searches don't meaningfully cumulate).
+    """
+    if not role_target:
+        return None
+    cutoff = datetime.datetime.utcnow() - datetime.timedelta(hours=hours)
+    result = await db.execute(
+        select(Scan)
+        .where(
+            Scan.id != current_scan_id,
+            Scan.status == "completed",
+            Scan.role_target == role_target,
+            Scan.completed_at.isnot(None),
+            Scan.completed_at >= cutoff,
+        )
+        .order_by(Scan.completed_at.desc())
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
+def _job_is_newer_than(job: dict, since: datetime.datetime) -> bool:
+    """
+    Return True if the job's posted_at (or scraped_at) is later than `since`.
+    Jobs without any timestamp are kept (better to risk a duplicate than drop
+    a fresh listing whose date the source omitted).
+    """
+    raw = job.get("posted_at") or job.get("scraped_at")
+    if not raw:
+        return True
+    try:
+        if isinstance(raw, datetime.datetime):
+            dt = raw
+        else:
+            dt = datetime.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return True
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    if since.tzinfo is not None:
+        since = since.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return dt > since
+
 
 async def _load_latest_resume(db: AsyncSession) -> Optional[dict]:
     """Load the most recently parsed resume profile from DB."""
@@ -261,6 +425,10 @@ async def _insert_jobs(db: AsyncSession, jobs: list[dict], scan_id: int | None =
             salary_max=j.get("salary_max"),
             salary_currency=j.get("salary_currency"),
             is_remote=j.get("is_remote"),
+            is_stale=bool(j.get("is_stale", False)),
+            first_seen_at=_parse_dt(j.get("first_seen_at")),
+            domain_confidence=j.get("domain_confidence"),
+            is_adjacent=bool(j.get("is_adjacent", False)),
         )
         db.add(job)
         inserted.append(job)
@@ -315,6 +483,10 @@ async def _update_skills_displacement(
         skill.urgency_score = d.get("urgency_score")
         skill.cluster_id = d.get("cluster_id")
         skill.ai_tasks_pct = d.get("ai_tasks_pct")
+        # Confidence written by double-scoring (Improvement 7).
+        # 1.0 = high (divergence ≤ 12), 0.66 = medium, 0.33 = low (3-call median).
+        if d.get("confidence") is not None:
+            skill.confidence = d["confidence"]
         skill.displacement_scored_at = now
 
     await db.commit()
@@ -338,8 +510,10 @@ async def _compute_match_scores(
     if not resume_skills_raw:
         return
 
-    # Build expanded skill → synonym list map from taxonomy
-    taxonomy_path = _Path(__file__).parent.parent.parent / "taxonomy" / "skills.json"
+    # Build expanded skill → synonym list map from taxonomy.
+    # Use the shared finder so the path is correct in both Docker and host layouts.
+    from scrapers.board_catalog import find_taxonomy_dir
+    taxonomy_path = find_taxonomy_dir() / "skills.json"
     try:
         taxonomy = _json.loads(taxonomy_path.read_text()).get("canonical_skills", {})
     except Exception:

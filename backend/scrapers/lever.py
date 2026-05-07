@@ -2,91 +2,90 @@
 Lever scraper — public JSON API, no Playwright required.
 Endpoint: https://api.lever.co/v0/postings/{slug}?mode=json
 
+Architecture note
+-----------------
+Like Greenhouse, the Lever public API is per-company. There is no
+cross-company global search. Companies are loaded from
+`taxonomy/lever_boards.json` (no longer hardcoded), prefiltered by user
+domain, and fanned out concurrently. Companies that 404 / return empty
+are negatively cached for 24h.
+
 Lever returns a flat JSON array (not wrapped like Greenhouse).
-createdAt field is milliseconds since epoch (not ISO string).
-Recency-first: jobs < 72h old prioritised, backfill from older.
+createdAt is milliseconds since epoch, not ISO.
 """
+import asyncio
 import json
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 from scrapers.base import BaseScraper
+from scrapers.board_catalog import load_catalog, select_companies, mark_dead
 
 API_BASE = "https://api.lever.co/v0/postings"
 RECENCY_HOURS = 72
+CATALOG_FILE = "lever_boards.json"
+CATALOG_NAME = "lever"
 
-# ---------------------------------------------------------------------------
-# Company → Lever slug mapping
-# Slugs verified against Lever API (200 + non-empty response).
-# Lever slugs = lowercased company name, hyphens for spaces.
-# Netflix/Plaid/Atlassian are kept but return [] — companies still use Lever
-# but have no open roles; they'll be skipped at runtime.
-# ---------------------------------------------------------------------------
-
-COMPANY_SLUGS: dict[str, str] = {
-    # Security / Identity
-    "Palantir":      "palantir",       # 31 security roles
-    "Saviynt":       "saviynt",        # 86 identity/security roles
-    "JumpCloud":     "jumpcloud",      # IAM/directory
-    # Cloud / Infrastructure
-    "Scaleway":      "scaleway",
-    "Neon":          "neon",
-    "Alloy":         "alloy",          # fintech/compliance
-    # AI / Data
-    "Mistral AI":    "mistral",
-    # Productivity / Observability
-    "LogRocket":     "logrocket",
-    "Cloudinary":    "cloudinary",
-    # Other tech
-    "Spotify":       "spotify",
-    "Zoox":          "zoox",
-    "Binance":       "binance",
-    "100ms":         "100ms",
-    "Plivo":         "plivo",
-    # Legacy — kept for backfill; return [] when company has no open roles
-    "Netflix":       "netflix",
-    "Plaid":         "plaid",
-    "Atlassian":     "atlassian",
-}
+_MAX_CONCURRENT_FETCHES = 8
 
 
 class LeverScraper(BaseScraper):
     source_name = "lever"
 
-    def __init__(self, company_slugs: Optional[dict[str, str]] = None):
+    def __init__(
+        self,
+        user_domain: Optional[str] = None,
+        company_slugs: Optional[dict[str, str]] = None,
+    ):
         super().__init__()
-        self._slugs = company_slugs or COMPANY_SLUGS
+        self._user_domain = user_domain
+        if company_slugs is not None:
+            self._slugs = company_slugs
+        else:
+            catalog = load_catalog(CATALOG_FILE)
+            self._slugs = select_companies(catalog, user_domain, CATALOG_NAME)
 
     # ------------------------------------------------------------------
     # Main entry point
     # ------------------------------------------------------------------
 
     async def fetch(self, role: str, limit: int) -> list[dict]:
-        """
-        Fetch up to `limit` jobs matching `role` across configured companies.
-        Fresh jobs (< 72h) prioritised; backfill from older if needed.
-        """
         self._rotate_fingerprint()
+
+        if not self._slugs:
+            self.logger.warning(
+                "no_companies_for_domain",
+                source=self.source_name,
+                domain=self._user_domain,
+            )
+            return []
+
+        sem = asyncio.Semaphore(_MAX_CONCURRENT_FETCHES)
+
+        async def _bounded(company: str, slug: str) -> list[dict]:
+            async with sem:
+                try:
+                    return await self._fetch_company(slug, company, role)
+                except RuntimeError as e:
+                    self.logger.warning(
+                        "company_skipped",
+                        source=self.source_name,
+                        company=company,
+                        slug=slug,
+                        reason=str(e),
+                    )
+                    if "404" in str(e) or "no jobs" in str(e).lower():
+                        mark_dead(CATALOG_NAME, slug)
+                    return []
+
+        tasks = [_bounded(c, s) for c, s in self._slugs.items()]
+        results_per_company = await asyncio.gather(*tasks, return_exceptions=False)
+
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=RECENCY_HOURS)
         fresh: list[dict] = []
         backfill: list[dict] = []
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=RECENCY_HOURS)
 
-        for company, slug in self._slugs.items():
-            if len(fresh) >= limit:
-                break
-
-            try:
-                company_jobs = await self._fetch_company(slug, company, role)
-            except RuntimeError as e:
-                self.logger.warning(
-                    "company_skipped",
-                    source=self.source_name,
-                    company=company,
-                    slug=slug,
-                    reason=str(e),
-                )
-                continue
-
+        for company_jobs in results_per_company:
             for job in company_jobs:
                 posted = _parse_posted_at(job.get("posted_at"))
                 if posted and posted >= cutoff:
@@ -104,6 +103,8 @@ class LeverScraper(BaseScraper):
             source=self.source_name,
             role=role,
             limit=limit,
+            companies_queried=len(self._slugs),
+            user_domain=self._user_domain,
             fresh=len(fresh),
             backfill_used=max(0, len(results) - len(fresh[:limit])),
             total=len(results),
@@ -133,7 +134,6 @@ class LeverScraper(BaseScraper):
             raise RuntimeError(f"Invalid JSON from {company} Lever: {e}")
 
         if not isinstance(raw_jobs, list):
-            # Some companies return {"data": [...]}
             if isinstance(raw_jobs, dict) and "data" in raw_jobs:
                 raw_jobs = raw_jobs["data"]
             else:
@@ -141,6 +141,9 @@ class LeverScraper(BaseScraper):
                     f"Unexpected Lever response shape for {company}: "
                     f"{type(raw_jobs).__name__}"
                 )
+
+        if not raw_jobs:
+            return []
 
         matched = []
         for raw in raw_jobs:
@@ -156,11 +159,12 @@ class LeverScraper(BaseScraper):
             categories = raw.get("categories", {})
             location = (
                 categories.get("location")
-                or categories.get("allLocations", [None])[0]
-                if isinstance(categories.get("allLocations"), list)
-                else categories.get("location")
+                or (
+                    categories.get("allLocations", [None])[0]
+                    if isinstance(categories.get("allLocations"), list)
+                    else None
+                )
             )
-
             apply_url = raw.get("applyUrl") or raw.get("hostedUrl", "")
             created_ms = raw.get("createdAt") or raw.get("updatedAt")
             posted_at = _ms_to_iso(created_ms)
@@ -194,17 +198,12 @@ class LeverScraper(BaseScraper):
 # ---------------------------------------------------------------------------
 
 def _build_description_html(raw: dict) -> str:
-    """
-    Lever jobs split content across multiple fields.
-    Combine them into one description for NLP extraction.
-    """
+    """Lever splits content across multiple fields. Combine for NLP extraction."""
     parts = []
-
     description = raw.get("description", "")
     if description:
         parts.append(description)
 
-    # 'lists' contains structured requirement sections
     for section in raw.get("lists", []):
         if isinstance(section, dict):
             section_title = section.get("text", "")
@@ -222,7 +221,6 @@ def _build_description_html(raw: dict) -> str:
 
 
 def _ms_to_iso(ms: Optional[int]) -> Optional[str]:
-    """Convert millisecond epoch timestamp to ISO 8601 string."""
     if not ms:
         return None
     try:

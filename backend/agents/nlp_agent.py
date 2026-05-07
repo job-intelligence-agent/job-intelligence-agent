@@ -19,10 +19,14 @@ from pathlib import Path
 from typing import Optional
 
 from agents.base_agent import BaseAgent, AgentError
+from services import checkpoint as cp
 from services.logger import get_logger, timed_operation
 from services.normalizer import strip_boilerplate
 
-_TAXONOMY_PATH = Path(__file__).parent.parent.parent / "taxonomy" / "skills.json"
+# Locate skills.json. Path differs between Docker (/app/taxonomy) and host
+# (project_root/taxonomy) layouts, so reuse the shared finder.
+from scrapers.board_catalog import find_taxonomy_dir as _find_tax_dir
+_TAXONOMY_PATH = _find_tax_dir() / "skills.json"
 
 # Hard-requirement signal phrases (preceding a skill mention)
 _HARD_REQ_SIGNALS = [
@@ -59,6 +63,7 @@ class NlpAgent(BaseAgent):
         jobs: list[dict],
         scan_id: int,
         use_llm_fallback: bool = True,
+        db=None,
     ) -> list[dict]:
         """
         Extract and aggregate skill frequency data from a list of job dicts.
@@ -68,6 +73,10 @@ class NlpAgent(BaseAgent):
           - title (str)
           - seniority (str) — from normalizer
 
+        When `db` is provided, the agent writes per-job cursor progress so
+        the SSE stream can render exact "47/100 jobs" updates and a future
+        pipeline restart can resume from the last completed job.
+
         Returns a list of skill frequency records conforming to NLP output_schema.
         """
         self.preflight("extract", {
@@ -76,7 +85,9 @@ class NlpAgent(BaseAgent):
         })
 
         with timed_operation(self.logger, "nlp", "run", scan_id=scan_id):
-            skill_records = await self._process_jobs(jobs, use_llm_fallback)
+            skill_records = await self._process_jobs(
+                jobs, use_llm_fallback, scan_id=scan_id, db=db
+            )
             cooccurrence_map = _build_cooccurrence(jobs, self._canonical_map)
             results = self._roll_up(skill_records, cooccurrence_map, len(jobs))
 
@@ -103,12 +114,15 @@ class NlpAgent(BaseAgent):
         self,
         jobs: list[dict],
         use_llm_fallback: bool,
+        scan_id: Optional[int] = None,
+        db=None,
     ) -> list[dict]:
         """
         Returns a flat list of per-job skill mentions:
         [{canonical, raw_variant, is_hard, seniority, job_idx}, ...]
         """
         mentions = []
+        total = len(jobs)
 
         for idx, job in enumerate(jobs):
             raw_desc = job.get("description", "") or ""
@@ -143,6 +157,17 @@ class NlpAgent(BaseAgent):
                         "seniority": seniority,
                         "job_idx": idx,
                     })
+
+            # Per-job checkpoint write — index of last completed job.
+            if db is not None and scan_id is not None:
+                company = (job.get("company") or "").strip()
+                op_msg = f"Processing job {idx + 1} of {total}"
+                if company:
+                    op_msg += f" — {company}"
+                await cp.update_job_cursor(
+                    db, scan_id, "nlp", idx + 1, total=total
+                )
+                await cp.set_operation(db, scan_id, op_msg)
 
         return mentions
 
@@ -222,6 +247,10 @@ class NlpAgent(BaseAgent):
             results.append({
                 "canonical_name": canonical,
                 "raw_variants": sorted(skill_variants[canonical]),
+                # Job indices this skill matched in. Consumed by the
+                # orchestrator's skill_observations writer (Phase 2 timeline)
+                # so we know which jobs' posted_at to bucket this skill into.
+                "job_indices": sorted(job_indices),
                 "frequency_pct": freq_pct,
                 "hard_req_pct": hard_pct,
                 "nice_to_have_pct": nice_pct,

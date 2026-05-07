@@ -5,22 +5,26 @@ and LinkedIn (via JobSpy's guest-API implementation).
 JobSpy is synchronous (uses requests internally); we run it in a thread pool
 via asyncio.to_thread so it never blocks the event loop.
 
+Resilience: each site is fetched in its own try/except block so one site
+failing (e.g. Indeed throwing a 429) does not abort the others. Per-site
+results, durations, and errors are recorded via services.source_health
+so the Admin dashboard can surface degraded sources.
+
 Site names (passed to JobSpy's site_name param):
   "linkedin"      → LinkedIn guest API (via JobSpy)
   "indeed"        → Indeed
   "glassdoor"     → Glassdoor
   "zip_recruiter" → ZipRecruiter
   "google"        → Google Jobs
-
-Usage in _SCRAPER_MAP:
-  ("scrapers.jobspy_scraper", "JobSpyScraper", {"sites": ["indeed"]})
 """
 import asyncio
 import logging
+import time
 from datetime import date, datetime, timezone
 from typing import Optional
 
 from scrapers.base import BaseScraper
+from services import source_health
 
 # Silence JobSpy's verbose logging
 logging.getLogger("JobSpy").setLevel(logging.WARNING)
@@ -34,16 +38,27 @@ _SITE_ALIASES = {
     "google":          "google",
 }
 
+# Reverse map: JobSpy's internal name → our canonical source label.
+# Used when recording per-site source-health rows.
+_REVERSE_SITE_ALIASES = {
+    "linkedin":      "linkedin_jobspy",
+    "indeed":        "indeed",
+    "glassdoor":     "glassdoor",
+    "zip_recruiter": "ziprecruiter",
+    "google":        "google",
+}
+
 
 class JobSpyScraper(BaseScraper):
     """
-    Thin async wrapper around JobSpy's synchronous scrape_jobs().
-    Instantiate with the sites list you want to scrape.
+    Async wrapper around JobSpy's synchronous scrape_jobs().
+    Iterates self._sites individually so a failure on one site does not
+    abort the others.
     """
 
     def __init__(self, sites: list[str]):
         # source_name must be set before super().__init__() which validates it
-        self.source_name = "_".join(sites)   # e.g. "indeed" or "zip_recruiter"
+        self.source_name = "_".join(sites)
         super().__init__()
         self._sites = sites
 
@@ -51,14 +66,47 @@ class JobSpyScraper(BaseScraper):
         try:
             from jobspy import scrape_jobs
         except ImportError:
-            raise RuntimeError("python-jobspy not installed — run: pip install python-jobspy")
+            raise RuntimeError(
+                "python-jobspy not installed — run: pip install python-jobspy"
+            )
+
+        per_site_limit = max(5, limit // max(1, len(self._sites)))
+        all_jobs: list[dict] = []
+
+        # Fetch each site individually so failures are isolated.
+        for site in self._sites:
+            site_jobs = await self._fetch_one_site(
+                scrape_jobs, site, role, per_site_limit
+            )
+            all_jobs.extend(site_jobs)
+            if len(all_jobs) >= limit:
+                break
+
+        self._jobs_fetched = len(all_jobs)
+        return all_jobs[:limit]
+
+    async def _fetch_one_site(
+        self, scrape_jobs_fn, site: str, role: str, limit: int
+    ) -> list[dict]:
+        """Run scrape_jobs for a single site, recording health independently."""
+        canonical = _REVERSE_SITE_ALIASES.get(site, site)
+        start = time.time()
 
         def _run() -> list[dict]:
-            df = scrape_jobs(
-                site_name=self._sites,
+            # Scale results_wanted to 2-3× the per-source cap, capped at 200
+            # (jobspy's effective per-call upper bound — beyond that, sites
+            # rate-limit pagination). The previous cap of 50 prevented deep
+            # scans from ever exceeding 50 jobs from any jobspy source.
+            results_wanted = min(max(limit * 2, 30), 200)
+            # hours_old window scales with limit. Quick/standard scans look
+            # at the freshest 72h; deep scans widen to 1 week so there's
+            # actually enough supply to fulfil the larger budget.
+            hours_window = 168 if limit >= 30 else 72
+            df = scrape_jobs_fn(
+                site_name=[site],
                 search_term=role,
-                results_wanted=min(limit * 2, 50),   # over-fetch for filtering
-                hours_old=72,
+                results_wanted=results_wanted,
+                hours_old=hours_window,
                 linkedin_fetch_description=True,
                 description_format="markdown",
                 verbose=0,
@@ -70,10 +118,17 @@ class JobSpyScraper(BaseScraper):
         try:
             raw_records = await asyncio.to_thread(_run)
         except Exception as e:
+            duration = time.time() - start
             self.logger.warning(
-                "jobspy_failed",
-                source=self.source_name,
-                sites=self._sites,
+                "jobspy_site_failed",
+                source=canonical,
+                site=site,
+                error=str(e),
+            )
+            await source_health.record_attempt(
+                source=canonical,
+                success=False,
+                duration_seconds=duration,
                 error=str(e),
             )
             return []
@@ -94,14 +149,14 @@ class JobSpyScraper(BaseScraper):
             posted_at = _format_date(rec.get("date_posted"))
             salary_raw = _format_salary(rec)
             external_id = str(rec.get("id") or "")
-            site = str(rec.get("site") or self._sites[0])
+            site_label = str(rec.get("site") or canonical)
 
             jobs.append(self._normalise_job(
                 title=title,
                 company=company,
                 description_html=desc,
                 apply_url=apply_url,
-                source=site,
+                source=site_label,
                 location=location,
                 posted_at=posted_at,
                 external_id=external_id or None,
@@ -111,14 +166,21 @@ class JobSpyScraper(BaseScraper):
             if len(jobs) >= limit:
                 break
 
-        self._jobs_fetched = len(jobs)
+        duration = time.time() - start
         self.logger.info(
-            "fetch_complete",
-            source=self.source_name,
-            sites=self._sites,
+            "jobspy_site_complete",
+            source=canonical,
+            site=site,
             role=role,
             raw=len(raw_records),
             matched=len(jobs),
+            duration_s=round(duration, 2),
+        )
+        await source_health.record_attempt(
+            source=canonical,
+            success=True,
+            jobs_returned=len(jobs),
+            duration_seconds=duration,
         )
         return jobs
 

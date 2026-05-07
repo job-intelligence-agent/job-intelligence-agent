@@ -34,14 +34,20 @@ async def get_jobs(
     source: Optional[str] = None,
     is_remote: Optional[bool] = None,
     min_match_score: Optional[float] = None,
+    include_adjacent: bool = Query(True, description="include domain-adjacent roles (default True)"),
     sort_by: Optional[str] = Query(None, description="match|recency|salary"),
     db: AsyncSession = Depends(get_db),
 ):
     """Paginated job cards for a scan, optionally filtered by seniority or match score."""
-    await _require_scan(db, scan_id)
+    scan = await _require_scan(db, scan_id)
 
-    from sqlalchemy import desc as _desc
-    base = select(Job).where(Job.scan_id == scan_id)
+    from sqlalchemy import desc as _desc, or_
+    # Cumulative scans union jobs from this scan AND its base scan so the
+    # user sees the combined dataset built up across runs.
+    scan_ids = [scan_id]
+    if getattr(scan, "base_scan_id", None):
+        scan_ids.append(scan.base_scan_id)
+    base = select(Job).where(Job.scan_id.in_(scan_ids))
     if seniority:
         base = base.where(Job.seniority == seniority)
     if source:
@@ -50,6 +56,8 @@ async def get_jobs(
         base = base.where(Job.is_remote == is_remote)
     if min_match_score is not None:
         base = base.where(Job.match_score >= min_match_score)
+    if not include_adjacent:
+        base = base.where(Job.is_adjacent == False)  # noqa: E712 - SQLAlchemy
     if sort_by == "match":
         base = base.order_by(_desc(Job.match_score))
     elif sort_by == "salary":
@@ -60,7 +68,9 @@ async def get_jobs(
     result = await db.execute(base.offset((page - 1) * page_size).limit(page_size))
     jobs = result.scalars().all()
 
-    count_result = await db.execute(select(func.count(Job.id)).where(Job.scan_id == scan_id))
+    count_result = await db.execute(
+        select(func.count(Job.id)).where(Job.scan_id.in_(scan_ids))
+    )
     total = count_result.scalar_one()
 
     cards = []
@@ -78,6 +88,10 @@ async def get_jobs(
             posted_at=j.posted_at,
             source=j.source,
             match_score=j.match_score,
+            is_stale=bool(j.is_stale),
+            first_seen_at=j.first_seen_at,
+            is_adjacent=bool(j.is_adjacent),
+            domain_confidence=j.domain_confidence,
         )
         cards.append(card)
 
@@ -232,6 +246,7 @@ async def get_displacement(
             ai_tasks_pct=s.ai_tasks_pct or 50,
             confidence_low=confidence_low,
             confidence_high=confidence_high,
+            score_confidence=s.confidence,
             history=skill_history,
             displacement_scored_at=s.displacement_scored_at.isoformat() if s.displacement_scored_at else None,
         ))

@@ -6,10 +6,20 @@ Each source failure is isolated — one blocked source does not abort the scan.
 Returns a flat list of raw job dicts ready for dedup + normalisation.
 """
 import asyncio
+import time
 from typing import Optional
 
 from agents.base_agent import BaseAgent
+from scrapers.role_normalizer import normalize as normalize_role
+from services import checkpoint as cp
+from services import source_health
 from services.logger import get_logger, timed_operation
+
+# Sources whose internal scraper records health per-site themselves
+# (jobspy iterates sites individually). Don't double-record from the agent layer.
+_SELF_RECORDS_HEALTH = {
+    "indeed", "glassdoor", "ziprecruiter", "google", "linkedin_jobspy"
+}
 
 logger = get_logger("scrape_agent")
 
@@ -48,31 +58,68 @@ class ScrapeAgent(BaseAgent):
         sources: list[str],
         tier: int,
         role_target: str = "",
+        user_domain: Optional[str] = None,
+        db=None,
+        scan_id: Optional[int] = None,
+        cumulative_mode: bool = False,
     ) -> list[dict]:
         """
-        Scrape up to `tier` jobs total across all requested sources.
-        Each source gets an equal share: tier // len(sources), minimum 5.
+        Scrape jobs across all requested sources, scaling per-source budget
+        with the requested tier.
 
-        Returns flat list of raw job dicts.
+        Why we don't divide tier by len(sources):
+          - 3-4 sources (Glassdoor, ZipRecruiter, Google, sometimes LinkedIn)
+            consistently return zero. Splitting tier by 8 hands them unused budget.
+          - Domain filter + dedup typically drop ~50% of raw jobs.
+          - Cumulative scans (base_scan_id set) lose another ~70% to exact-hash
+            dedup against the base scan.
+
+        Per-source budget = max(15, tier * 2 / EFFECTIVE_SOURCES) * dedup_multiplier.
+        For tier=100 fresh:      ≈ 40/source × 5 working ≈ 200 raw → ~80-100 unique.
+        For tier=100 cumulative: ≈ 100/source × 5 working ≈ 500 raw → ~80 unique deltas.
         """
-        self.preflight("scrape", {"source_blocked": False, "retry_count": 0})
+        # Each concrete scraper rotates its own fingerprint inside fetch(),
+        # so declare fingerprint_ready=True at the dispatcher level. Without
+        # this, the preflight emits a misleading "No fingerprint loaded"
+        # warning every scan.
+        self.preflight("scrape", {
+            "source_blocked": False,
+            "retry_count": 0,
+            "fingerprint_ready": True,
+        })
 
         if not sources:
             self.logger.warning("no_sources_configured")
             return []
 
-        per_source_limit = max(5, tier // len(sources))
+        # Per-source budget scales with tier and accounts for known fail-rate.
+        # See run() docstring for the math.
+        EFFECTIVE_SOURCES = 5
+        dedup_multiplier = 2.5 if cumulative_mode else 1.0
+        per_source_limit = int(
+            max(15, (tier * 2) // EFFECTIVE_SOURCES) * dedup_multiplier
+        )
+        normalized_role = normalize_role(role_target) if role_target else role_target
+        if normalized_role != role_target:
+            self.logger.info(
+                "role_normalized",
+                original=role_target,
+                normalized=normalized_role,
+            )
         self.logger.info(
             "scrape_started",
             sources=sources,
             tier=tier,
             per_source_limit=per_source_limit,
-            role=role_target,
+            role=normalized_role,
+            user_domain=user_domain,
         )
 
         with timed_operation(self.logger, "scraper", "run", tier=tier):
             tasks = [
-                self._scrape_source(source, per_source_limit, role_target)
+                self._scrape_source(
+                    source, per_source_limit, normalized_role, user_domain
+                )
                 for source in sources
                 if source in _SCRAPER_MAP
             ]
@@ -86,6 +133,10 @@ class ScrapeAgent(BaseAgent):
                     source=source,
                     error=str(result),
                 )
+                if db is not None and scan_id is not None:
+                    await cp.mark_source_blocked(
+                        db, scan_id, source, reason=str(result)[:200],
+                    )
             elif isinstance(result, list):
                 self.logger.info(
                     "source_done",
@@ -93,6 +144,12 @@ class ScrapeAgent(BaseAgent):
                     count=len(result),
                 )
                 all_jobs.extend(result)
+                # Update source_progress_json so the SSE stream reflects each
+                # source's outcome instead of staying frozen at "pending".
+                if db is not None and scan_id is not None:
+                    await cp.mark_source_complete(
+                        db, scan_id, source, jobs_scraped=len(result),
+                    )
 
         self.logger.info("scrape_complete", total_jobs=len(all_jobs))
         return all_jobs
@@ -102,14 +159,46 @@ class ScrapeAgent(BaseAgent):
         source: str,
         limit: int,
         role_target: str,
+        user_domain: Optional[str] = None,
     ) -> list[dict]:
-        """Instantiate the appropriate scraper and run it."""
+        """Instantiate the appropriate scraper, run it, and record health."""
         module_path, class_name, kwargs = _SCRAPER_MAP[source]
         import importlib
+        import inspect as _inspect
         module = importlib.import_module(module_path)
         scraper_cls = getattr(module, class_name)
-        scraper = scraper_cls(**kwargs)
-        return await scraper.fetch(role=_expand_role(role_target) or "", limit=limit)
+        ctor_kwargs = dict(kwargs)
+        try:
+            sig = _inspect.signature(scraper_cls.__init__)
+            if "user_domain" in sig.parameters:
+                ctor_kwargs["user_domain"] = user_domain
+        except (TypeError, ValueError):
+            pass
+        scraper = scraper_cls(**ctor_kwargs)
+
+        start = time.time()
+        try:
+            jobs = await scraper.fetch(role=_expand_role(role_target) or "", limit=limit)
+        except Exception as e:
+            duration = time.time() - start
+            if source not in _SELF_RECORDS_HEALTH:
+                await source_health.record_attempt(
+                    source=source,
+                    success=False,
+                    duration_seconds=duration,
+                    error=str(e),
+                )
+            raise
+
+        duration = time.time() - start
+        if source not in _SELF_RECORDS_HEALTH:
+            await source_health.record_attempt(
+                source=source,
+                success=True,
+                jobs_returned=len(jobs),
+                duration_seconds=duration,
+            )
+        return jobs
 
 
 # ---------------------------------------------------------------------------

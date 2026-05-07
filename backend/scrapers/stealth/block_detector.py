@@ -129,14 +129,20 @@ def inspect(
                 status_code=status_code,
             )
 
-    # 4. Honeypot links in page HTML
-    for pattern in _HONEYPOT_PATTERNS:
-        if pattern.search(body):
-            return BlockResult.block(
-                reason="Honeypot link pattern detected in page HTML",
-                honeypot=True,
-                status_code=status_code,
-            )
+    # 4. Honeypot links in page HTML.
+    # Skip this check for JSON API responses. ATS APIs (Greenhouse, Lever,
+    # LinkedIn guest API) return job descriptions as embedded HTML strings —
+    # cybersecurity job posts that legitimately mention "honeypot" deployment
+    # match our regex even though the response is benign JSON.
+    # Honeypot defenses target HTML page crawlers, not JSON consumers.
+    if not api_call:
+        for pattern in _HONEYPOT_PATTERNS:
+            if pattern.search(body):
+                return BlockResult.block(
+                    reason="Honeypot link pattern detected in page HTML",
+                    honeypot=True,
+                    status_code=status_code,
+                )
 
     return BlockResult.clean()
 

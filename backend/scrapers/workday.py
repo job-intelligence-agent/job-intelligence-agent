@@ -22,10 +22,17 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 from scrapers.base import BaseScraper
+from scrapers.env_detect import detect as detect_env
 from scrapers.stealth.block_detector import inspect as detect_block
 from scrapers.stealth.header_forge import forge
+from scrapers.stealth.playwright_human import (
+    humanize_interaction, reading_delay, save_storage_state,
+    storage_state_for, warmup_session,
+)
 
 RECENCY_HOURS = 72
+
+_ENV = detect_env()
 
 # ---------------------------------------------------------------------------
 # Company → Workday career site config
@@ -48,16 +55,8 @@ COMPANY_CONFIGS: dict[str, tuple[str, str, str]] = {
     "ManTech":            ("mantech",         "5", "External"),
 }
 
-# Playwright launch args required for WSL2 / Docker / headless Linux.
-# Without --no-sandbox Chromium crashes silently; without --disable-dev-shm-usage
-# it OOMs on the shared /dev/shm (64 MB default in WSL2).
-_PW_ARGS = [
-    "--no-sandbox",
-    "--disable-dev-shm-usage",
-    "--disable-gpu",
-    "--disable-setuid-sandbox",
-    "--disable-blink-features=AutomationControlled",
-]
+# Browser args derived from runtime environment (WSL2/Docker/macOS/etc.)
+_PW_ARGS = list(_ENV.playwright_args)
 
 # Selectors tried in order — Workday's generated CSS class names change across
 # tenant versions; data-automation-id attributes are stable.
@@ -95,7 +94,15 @@ class WorkdayScraper(BaseScraper):
                 if len(jobs) >= limit:
                     break
 
-                ctx = await browser.new_context(**fp.to_playwright_context())
+                # Reuse cookies/storage from prior sessions to look like a
+                # returning visitor with history. New context per company so
+                # cross-host fingerprinting can't link us across them.
+                host = f"{subdomain}.wd{wd_ver}.myworkdayjobs.com"
+                ctx_kwargs = fp.to_playwright_context()
+                prior_state = storage_state_for(host)
+                if prior_state is not None:
+                    ctx_kwargs["storage_state"] = prior_state
+                ctx = await browser.new_context(**ctx_kwargs)
                 page = await ctx.new_page()
                 await page.set_extra_http_headers(forge(fp))
 
@@ -105,6 +112,14 @@ class WorkdayScraper(BaseScraper):
                     await Stealth().apply_stealth_async(page)
                 except ImportError:
                     pass
+
+                # Warm-up: visit the careers landing before drilling into
+                # job-search results. Real users browse to the site first;
+                # bot detection weights "first request is a deep URL" heavily.
+                careers_url = (
+                    f"https://{subdomain}.wd{wd_ver}.myworkdayjobs.com/en-US/{site}"
+                )
+                await warmup_session(page, careers_url)
 
                 try:
                     company_jobs = await self._scrape_company(
@@ -127,6 +142,8 @@ class WorkdayScraper(BaseScraper):
                         error=str(e),
                     )
                 finally:
+                    # Persist cookies for next visit, then close context.
+                    await save_storage_state(ctx, host)
                     await ctx.close()
 
             await browser.close()
@@ -162,6 +179,10 @@ class WorkdayScraper(BaseScraper):
             await page.goto(search_url, wait_until="domcontentloaded", timeout=30_000)
         except PWTimeout:
             raise RuntimeError(f"Workday page timeout for {company}")
+
+        # Look at the page like a person would before extracting.
+        await reading_delay(1500, 3500)
+        await humanize_interaction(page)
 
         # Detect Cloudflare/bot-detection redirect to community.workday.com — this
         # happens immediately when the IP is blocked (datacenter, WSL2). Fail fast

@@ -22,7 +22,8 @@ from agents.nlp_agent import _tokenize, _build_cooccurrence
 from services.logger import get_logger, timed_operation
 from config import settings
 
-_TAXONOMY_PATH = Path(__file__).parent.parent.parent / "taxonomy" / "skills.json"
+from scrapers.board_catalog import find_taxonomy_dir as _find_tax_dir
+_TAXONOMY_PATH = _find_tax_dir() / "skills.json"
 
 # Frequency threshold above which an absent skill qualifies as a gap
 GAP_FREQUENCY_THRESHOLD = 15.0  # % of jobs requiring the skill

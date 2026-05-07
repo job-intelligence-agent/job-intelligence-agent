@@ -20,7 +20,9 @@ from models.skill import Skill
 from models.resume import Resume
 from services.key_vault import KeyVault
 from services.logger import get_logger
+from services import source_health as source_health_svc
 from config import settings
+from scrapers.env_detect import detect as detect_env
 
 router = APIRouter()
 logger = get_logger("admin")
@@ -101,6 +103,54 @@ async def system_health(
             total_jobs=0,
             total_resumes=0,
         )
+
+
+# ---------------------------------------------------------------------------
+# Environment / scraper-coverage warnings
+# ---------------------------------------------------------------------------
+
+class EnvironmentInfo(BaseModel):
+    platform: str
+    residential_ip: bool
+    warnings: List[str]
+
+
+@router.get("/environment", response_model=EnvironmentInfo)
+async def environment_info(authorization: Optional[str] = Header(None)):
+    """
+    Returns the runtime platform (wsl2, docker-host, docker-bridge, etc.)
+    and any warnings the user should see about scraper coverage.
+    The Admin page surfaces `warnings` so silent failures become visible.
+    """
+    _check_auth(authorization)
+    env = detect_env()
+    return EnvironmentInfo(
+        platform=env.platform,
+        residential_ip=env.residential_ip,
+        warnings=list(env.warnings),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Source health
+# ---------------------------------------------------------------------------
+
+class SourceHealthRecord(BaseModel):
+    source: str
+    status: str
+    last_checked: Optional[str] = None
+    jobs_returned: Optional[int] = None
+    duration_seconds: Optional[int] = None
+    consecutive_failures: int
+    error_message: Optional[str] = None
+
+
+@router.get("/source-health", response_model=List[SourceHealthRecord])
+async def source_health_endpoint(authorization: Optional[str] = Header(None)):
+    """Per-source health for the Admin dashboard. Surfaces silent failures."""
+    _check_auth(authorization)
+    records = await source_health_svc.get_all()
+    return [SourceHealthRecord(**r) for r in records]
 
 
 # ---------------------------------------------------------------------------
